@@ -1,5 +1,6 @@
 // Canvas2D renderer: board, pieces, hold/next, particles and juice.
 import type { ActivePiece, FX } from "../engine/engine";
+import type { RatingIcon } from "../review/types";
 import {
   BOARD_W,
   CELL_TO_PIECE,
@@ -43,6 +44,39 @@ export interface RenderView {
   showGhost: boolean;
   /** 40L: lines still needed. A dashed gold finish line is drawn that many rows above the floor. */
   finishRows?: number | null;
+  /** Post-game review annotations for the current piece. */
+  review?: ReviewOverlay | null;
+}
+
+export interface ReviewOverlay {
+  played: { cells: [number, number][]; color: string; icon: RatingIcon } | null;
+  better: { cells: [number, number][]; type: PieceType | null; label: string } | null;
+  fix: { cells: [number, number][]; type: PieceType | null; label: string } | null;
+  holes: [number, number][];
+  /** Look-ahead: where the next queue pieces go after this move (numbered from 2). */
+  plan: { type: PieceType; cells: [number, number][]; n: number }[];
+  marks: { x: number; y: number; kind: "hole" | "problem" | "target" | "idea"; label: string | null }[];
+  columns: { x: number; kind: "well" | "keep-clear" | "overstacked" }[];
+}
+
+const MARK_COL: Record<string, string> = {
+  hole: "229,55,42",
+  problem: "240,138,60",
+  target: "127,181,68",
+  idea: "79,143,224",
+};
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+interface Label {
+  text: string;
+  color: string;
+  anchor: Rect;
+  prio: number;
 }
 
 export interface VisualOpts {
@@ -548,6 +582,8 @@ export class Renderer {
       }
     }
 
+    if (v.review) this.drawReviewUnder(v.review, now);
+
     // coach hint ghost
     if (v.hint) {
       const hcells = SHAPES[v.hint.type][v.hint.rot].map(([dx, dy]) => [v.hint!.x + dx, v.hint!.y + dy] as [number, number]);
@@ -595,6 +631,8 @@ export class Renderer {
       this.lastPiece = p;
     }
 
+    if (v.review) this.drawReviewOver(v.review, now);
+
     // flashes
     this.flashes = this.flashes.filter((f) => now - f.t0 < f.dur);
     for (const f of this.flashes) {
@@ -628,6 +666,330 @@ export class Renderer {
     ctx.lineTo(BX + BW + 1.5, BY + BH + 1.5);
     ctx.lineTo(BX + BW + 1.5, BY);
     ctx.stroke();
+    ctx.restore();
+  }
+
+  // ---------- review overlays ----------
+  // Layering: column tints → better/fix ghosts → holes → Claude's marks → played outline → badge → labels.
+  // Labels are laid out last with collision avoidance so nothing overlaps.
+
+  private unionPath(cells: [number, number][], inset: number): Path2D {
+    const set = new Set(cells.map(([x, y]) => `${x},${y}`));
+    const has = (x: number, y: number) => set.has(`${x},${y}`);
+    const p = new Path2D();
+    for (const [x, y] of cells) {
+      if (y < VISIBLE_TOP - 2) continue;
+      const X0 = this.cellX(x),
+        Y0 = this.cellY(y),
+        X1 = X0 + CS,
+        Y1 = Y0 + CS;
+      const l = X0 + inset,
+        r = X1 - inset,
+        t = Y0 + inset,
+        b = Y1 - inset;
+      const L = has(x - 1, y) ? X0 : l,
+        R = has(x + 1, y) ? X1 : r,
+        T = has(x, y - 1) ? Y0 : t,
+        B = has(x, y + 1) ? Y1 : b;
+      if (!has(x, y - 1)) {
+        p.moveTo(L, t);
+        p.lineTo(R, t);
+      }
+      if (!has(x, y + 1)) {
+        p.moveTo(L, b);
+        p.lineTo(R, b);
+      }
+      if (!has(x - 1, y)) {
+        p.moveTo(l, T);
+        p.lineTo(l, B);
+      }
+      if (!has(x + 1, y)) {
+        p.moveTo(r, T);
+        p.lineTo(r, B);
+      }
+    }
+    return p;
+  }
+
+  private boxOf(cells: [number, number][]): Rect {
+    let x0 = 1e9,
+      y0 = 1e9,
+      x1 = -1e9,
+      y1 = -1e9;
+    for (const [x, y] of cells) {
+      x0 = Math.min(x0, this.cellX(x));
+      y0 = Math.min(y0, this.cellY(y));
+      x1 = Math.max(x1, this.cellX(x) + CS);
+      y1 = Math.max(y1, this.cellY(y) + CS);
+    }
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  private ghost(cells: [number, number][], type: PieceType | null, rgbCol: string, now: number) {
+    const ctx = this.ctx;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 3.2);
+    ctx.save();
+    // piece-coloured translucent body so it reads as "a piece goes here"
+    if (type) {
+      const spr = this.block(type, PIECE_COLORS[type]);
+      ctx.globalAlpha = 0.28 + 0.1 * pulse;
+      for (const [x, y] of cells) ctx.drawImage(spr, this.cellX(x), this.cellY(y), CS, CS);
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = `rgba(${rgbCol},${0.1 + 0.06 * pulse})`;
+    for (const [x, y] of cells) ctx.fillRect(this.cellX(x), this.cellY(y), CS, CS);
+    ctx.shadowColor = `rgba(${rgbCol},0.9)`;
+    ctx.shadowBlur = 10;
+    ctx.strokeStyle = `rgba(${rgbCol},1)`;
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = "round";
+    ctx.setLineDash([7, 4]);
+    ctx.lineDashOffset = -now * 14;
+    ctx.stroke(this.unionPath(cells, 1.5));
+    ctx.restore();
+  }
+
+  private drawReviewUnder(r: ReviewOverlay, now: number) {
+    const ctx = this.ctx;
+    for (const c of r.columns) {
+      const x = this.cellX(c.x);
+      const col = c.kind === "well" ? "63,214,200" : c.kind === "keep-clear" ? "232,185,35" : "229,55,42";
+      const g = ctx.createLinearGradient(0, BY, 0, BY + BH);
+      if (c.kind === "overstacked") {
+        g.addColorStop(0, `rgba(${col},0.2)`);
+        g.addColorStop(0.6, `rgba(${col},0)`);
+      } else {
+        g.addColorStop(0, `rgba(${col},0)`);
+        g.addColorStop(1, `rgba(${col},0.2)`);
+      }
+      ctx.fillStyle = g;
+      ctx.fillRect(x, BY, CS, BH);
+      // marker under the floor instead of a label inside the board
+      ctx.fillStyle = `rgba(${col},0.95)`;
+      roundRect(ctx, x + 4, BY + BH + 5, CS - 8, 3, 1.5);
+      ctx.fill();
+    }
+    for (const p of r.plan) {
+      ctx.save();
+      const spr = this.block(p.type, PIECE_COLORS[p.type]);
+      ctx.globalAlpha = 0.2;
+      for (const [x, y] of p.cells) ctx.drawImage(spr, this.cellX(x), this.cellY(y), CS, CS);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "rgba(225,232,255,0.55)";
+      ctx.lineWidth = 1.5;
+      ctx.lineJoin = "round";
+      ctx.setLineDash([3, 4]);
+      ctx.stroke(this.unionPath(p.cells, 2.5));
+      ctx.restore();
+    }
+    if (r.better) this.ghost(r.better.cells, r.better.type, "127,181,68", now);
+    if (r.fix) this.ghost(r.fix.cells, r.fix.type, "79,143,224", now);
+  }
+
+  private drawReviewOver(r: ReviewOverlay, now: number) {
+    const ctx = this.ctx;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 3.2);
+    const labels: Label[] = [];
+    const obstacles: Rect[] = [];
+
+    // holes: one hatched capsule per vertical run instead of a circle per cell
+    const byCol = new Map<number, number[]>();
+    for (const [x, y] of r.holes) byCol.set(x, [...(byCol.get(x) ?? []), y]);
+    const runs: Rect[] = [];
+    for (const [x, ys] of byCol) {
+      ys.sort((a, b) => a - b);
+      let s = ys[0],
+        prev = ys[0];
+      const flush = () => runs.push({ x: this.cellX(x) + 3, y: this.cellY(s) + 3, w: CS - 6, h: (prev - s + 1) * CS - 6 });
+      for (const y of ys.slice(1)) {
+        if (y === prev + 1) prev = y;
+        else {
+          flush();
+          s = prev = y;
+        }
+      }
+      flush();
+    }
+    for (const b of runs) {
+      ctx.save();
+      roundRect(ctx, b.x, b.y, b.w, b.h, 6);
+      ctx.fillStyle = `rgba(229,55,42,${0.18 + 0.1 * pulse})`;
+      ctx.fill();
+      ctx.clip();
+      ctx.strokeStyle = "rgba(255,120,105,0.45)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let k = -b.h; k < b.w + b.h; k += 8) {
+        ctx.moveTo(b.x + k, b.y);
+        ctx.lineTo(b.x + k - b.h, b.y + b.h);
+      }
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      roundRect(ctx, b.x, b.y, b.w, b.h, 6);
+      ctx.strokeStyle = "rgba(255,105,90,0.95)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (runs.length) {
+      const top = runs.reduce((a, b) => (b.y < a.y ? b : a));
+      const n = r.holes.length;
+      labels.push({ text: n === 1 ? "HOLE" : `${n} HOLES`, color: "#e5372a", anchor: top, prio: 2 });
+    }
+
+    // Claude's marks (skip ones that just repeat an engine hole)
+    const holeSet = new Set(r.holes.map(([x, y]) => `${x},${y}`));
+    for (const m of r.marks) {
+      const col = MARK_COL[m.kind];
+      const b = { x: this.cellX(m.x) + 3, y: this.cellY(m.y) + 3, w: CS - 6, h: CS - 6 };
+      if (!(m.kind === "hole" && holeSet.has(`${m.x},${m.y}`))) {
+        ctx.save();
+        ctx.shadowColor = `rgba(${col},0.8)`;
+        ctx.shadowBlur = 8;
+        ctx.strokeStyle = `rgba(${col},${0.8 + 0.2 * pulse})`;
+        ctx.lineWidth = 2;
+        roundRect(ctx, b.x, b.y, b.w, b.h, 6);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (m.label) labels.push({ text: m.label.toUpperCase(), color: `rgb(${col})`, anchor: b, prio: 3 });
+    }
+
+    // what was played
+    let badge: { x: number; y: number } | null = null;
+    if (r.played) {
+      ctx.save();
+      ctx.shadowColor = r.played.color;
+      ctx.shadowBlur = 14;
+      ctx.strokeStyle = r.played.color;
+      ctx.lineWidth = 3;
+      ctx.lineJoin = "round";
+      ctx.stroke(this.unionPath(r.played.cells, 1.5));
+      ctx.restore();
+      const b = this.boxOf(r.played.cells);
+      obstacles.push(b);
+      badge = { x: Math.min(BX + BW - 13, b.x + b.w - 1), y: Math.max(BY + 13, b.y + 1) };
+    }
+
+    if (r.better) {
+      const b = this.boxOf(r.better.cells);
+      obstacles.push(b);
+      labels.push({ text: r.better.label, color: "#7fb544", anchor: b, prio: 0 });
+    }
+    if (r.fix) {
+      const b = this.boxOf(r.fix.cells);
+      obstacles.push(b);
+      labels.push({ text: r.fix.label, color: "#4f8fe0", anchor: b, prio: 1 });
+    }
+
+    // plan step numbers
+    for (const p of r.plan) {
+      const top = p.cells.reduce((a, c) => (c[1] < a[1] || (c[1] === a[1] && c[0] < a[0]) ? c : a));
+      const x = this.cellX(top[0]) + CS / 2,
+        y = this.cellY(top[1]) + CS / 2;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, 9, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(14,16,24,0.92)";
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = PIECE_COLORS[p.type];
+      ctx.stroke();
+      ctx.fillStyle = "#eef1f8";
+      ctx.font = `700 11px ${this.font}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(p.n), x, y + 0.5);
+      ctx.restore();
+      obstacles.push({ x: x - 10, y: y - 10, w: 20, h: 20 });
+    }
+
+    if (badge && r.played) {
+      this.badge(badge.x, badge.y, 12, r.played.color, r.played.icon);
+      obstacles.push({ x: badge.x - 13, y: badge.y - 13, w: 26, h: 26 });
+    }
+    this.layoutLabels(labels, obstacles);
+  }
+
+  badge(x: number, y: number, rad: number, color: string, icon: RatingIcon) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, rad, 0, Math.PI * 2);
+    ctx.shadowColor = "rgba(0,0,0,0.6)";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(10,11,16,0.9)";
+    ctx.stroke();
+    const k = rad / 12;
+    ctx.translate(x - 12 * k, y - 12 * k);
+    ctx.scale(k, k);
+    const p = new Path2D(icon.path);
+    if (icon.stroke) {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = icon.width;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke(p);
+    } else {
+      ctx.fillStyle = "#fff";
+      ctx.fill(p);
+    }
+    ctx.restore();
+  }
+
+  /** Places pill labels next to their anchors without overlapping each other, the badge or highlighted pieces. */
+  private layoutLabels(labels: Label[], obstacles: Rect[]) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.font = `700 10.5px ${this.displayFont}`;
+    ctx.letterSpacing = "1px";
+    const H = 16;
+    const placed: Rect[] = [];
+    const hit = (a: Rect, b: Rect) => a.x < b.x + b.w + 2 && b.x < a.x + a.w + 2 && a.y < b.y + b.h + 2 && b.y < a.y + a.h + 2;
+    const inBoard = (a: Rect) => a.x >= BX + 2 && a.x + a.w <= BX + BW - 2 && a.y >= BY + 2 && a.y + a.h <= BY + BH - 2;
+    const clampX = (x: number, w: number) => Math.max(BX + 3, Math.min(BX + BW - w - 3, x));
+    labels.sort((a, b) => a.prio - b.prio);
+    for (const l of labels) {
+      const w = ctx.measureText(l.text).width + 10;
+      const a = l.anchor;
+      const cx = a.x + a.w / 2;
+      const cands: Rect[] = [
+        { x: clampX(cx - w / 2, w), y: a.y - H - 4, w, h: H },
+        { x: clampX(cx - w / 2, w), y: a.y + a.h + 4, w, h: H },
+        { x: a.x - w - 5, y: a.y + a.h / 2 - H / 2, w, h: H },
+        { x: a.x + a.w + 5, y: a.y + a.h / 2 - H / 2, w, h: H },
+      ];
+      for (let k = 1; k <= 6; k++) cands.push({ x: clampX(cx - w / 2, w), y: a.y - H - 4 - k * (H + 4), w, h: H });
+      for (let k = 1; k <= 4; k++) cands.push({ x: clampX(cx - w / 2, w), y: a.y + a.h + 4 + k * (H + 4), w, h: H });
+      const ok = (c: Rect, strict: boolean) => inBoard(c) && !placed.some((p) => hit(p, c)) && (!strict || !obstacles.some((o) => hit(o, c)));
+      let spot = cands.find((c) => ok(c, true)) ?? cands.find((c) => ok(c, false));
+      if (!spot) spot = { ...cands[0], y: Math.max(BY + 2, cands[0].y) };
+      placed.push(spot);
+      // leader line when the label had to move away from its anchor
+      const near = Math.abs(spot.y + H / 2 - (a.y + a.h / 2)) < a.h / 2 + H + 8 && Math.abs(spot.x + w / 2 - cx) < a.w / 2 + w;
+      if (!near) {
+        ctx.strokeStyle = l.color;
+        ctx.globalAlpha = 0.8;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(spot.x + w / 2, spot.y + (spot.y < a.y ? H : 0));
+        ctx.lineTo(cx, spot.y < a.y ? a.y : a.y + a.h);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      roundRect(ctx, spot.x, spot.y, w, H, 3);
+      ctx.fillStyle = l.color;
+      ctx.fill();
+      ctx.fillStyle = "#0b0c10";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(l.text, spot.x + 5, spot.y + 8.5);
+    }
     ctx.restore();
   }
 

@@ -23,6 +23,8 @@ export interface StoredItem {
   size: number;
   mtime: number;
   meta: StoredMeta | null;
+  /** A Claude review has been generated for this replay. */
+  reviewed?: boolean;
 }
 
 let serverOk: boolean | null = null;

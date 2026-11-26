@@ -156,14 +156,16 @@ void main(){
   blossom: `
 void main(){
   vec2 uv = cam(gl_FragCoord.xy/uRes); float ar=uRes.x/uRes.y; vec2 p = vec2(uv.x*ar, uv.y);
-  vec3 col = mix(vec3(1.,.8,.86), vec3(.84,.78,.98), clamp(uv.y + .08*sin(uv.x*3.+uTime*.05),0.,1.));
-  col += vec3(1.,.95,.9)*exp(-length(p-vec2(.75*ar,.85))*2.5)*.25;
+  // dark rose night: deep wine to near-black, a crimson moon glow, drifting red bokeh and petals
+  vec3 col = mix(vec3(.11,.015,.035), vec3(.035,.008,.02), clamp(uv.y + .08*sin(uv.x*3.+uTime*.05),0.,1.));
+  col += vec3(.75,.12,.22)*exp(-length(p-vec2(.75*ar,.85))*2.8)*.32;
+  col += vec3(.45,.05,.12)*exp(-uv.y*2.6)*.22;
   for(int i=0;i<3;i++){
     float fi=float(i);
     vec2 g = p*(2.5+fi*2.) + vec2(uTime*.015*(fi+1.), -uTime*.02*(fi+1.));
     vec2 id=floor(g); vec2 f=fract(g)-.5; float r=h21(id+fi*13.);
     vec2 o=(vec2(h21(id+1.),h21(id+2.))-.5)*.5; float d=length(f-o); float sz=.12+.18*r;
-    col += vec3(1.,.97,.99)*smoothstep(sz, sz*.6, d)*step(.62,r)*(.16-fi*.03);
+    col += vec3(.95,.3,.42)*smoothstep(sz, sz*.6, d)*step(.62,r)*(.09-fi*.02);
   }
   for(int i=0;i<2;i++){
     float fi=float(i);
@@ -174,10 +176,11 @@ void main(){
     float a = uTime*(r-.5)*2.5 + r*20.;
     f = mat2(cos(a),-sin(a),sin(a),cos(a))*f;
     float petal = smoothstep(.15,.1,length(f*vec2(1.,2.1)))*step(.72,r);
-    col = mix(col, vec3(1.,.62,.76), petal*.75);
+    col = mix(col, vec3(.86,.16,.3), petal*.7);
   }
-  col *= 1.+uPulse*.12;
-  gl_FragColor = vec4(min(col*uInt*1.08, vec3(1.)),1.);
+  float vig = smoothstep(1.3,.3,length((uv-.5)*vec2(ar*.9,1.))); col *= mix(.55,1.,vig);
+  col *= 1.+uPulse*.2;
+  gl_FragColor = vec4(min(col*uInt*1.1, vec3(1.)),1.);
 }`,
   lagoon: `
 void main(){
@@ -319,31 +322,6 @@ void main(){
   col += vec3(.55,.6,.7)*rain;
   float vig = smoothstep(1.3,.3,length((uv-.5)*vec2(ar*.9,1.))); col *= mix(.55,1.,vig);
   gl_FragColor = vec4(aces(col*uInt*1.35),1.);
-}`,
-  ember: `
-void main(){
-  vec2 uv = cam(gl_FragCoord.xy/uRes); float ar=uRes.x/uRes.y; vec2 p = vec2(uv.x*ar, uv.y);
-  vec2 hp = p + vec2(0., .02*(fbm(p*6.+vec2(0.,-uTime*.3))-.5));
-  float heat = fbm(vec2(hp.x*2.2, hp.y*3. - uTime*.06) + fbm(hp*3.-uTime*.025));
-  float base = exp(-uv.y*3.2);
-  vec3 col = vec3(.02,.008,.01);
-  col += vec3(1.,.3,.05)*base*heat*1.3*(1.+uPulse*.5);
-  col += vec3(.6,.08,.02)*base*.4;
-  col += vec3(1.,.6,.2)*pow(base*heat,3.)*1.5;
-  for(int i=0;i<3;i++){
-    float fi=float(i);
-    vec2 g = p*(7.+fi*5.);
-    g.y -= uTime*(.32+fi*.18);
-    g.x += sin(g.y*.5 + uTime*.3 + fi)*.4;
-    vec2 id = floor(g); vec2 f = fract(g)-.5; float r = h21(id+fi*17.);
-    vec2 o = (vec2(h21(id+3.), h21(id+8.))-.5)*.6;
-    float d = length(f-o);
-    float fl = .6+.4*sin(uTime*3.5*r + r*30.);
-    float life = smoothstep(1.1, .1, uv.y + r*.4);
-    col += vec3(1.,.55,.15)*exp(-d*d*(500.-fi*120.))*step(.78,r)*fl*life*(1.2-fi*.3);
-  }
-  float vig = smoothstep(1.3,.3,length((uv-.5)*vec2(ar*.9,1.))); col *= mix(.5,1.,vig);
-  gl_FragColor = vec4(aces(col*uInt*1.2),1.);
 }`,
 };
 

@@ -65,11 +65,14 @@ export async function GET(request: Request) {
   }
   await fs.mkdir(dir, { recursive: true });
   const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".ttr"));
+  // reviews live in replays/reviews/<kind>__<name>.json
+  const reviewed = new Set(await fs.readdir(path.join(ROOT, "reviews")).catch(() => [] as string[]));
   const items = await Promise.all(
     files.map(async (f) => {
       const p = path.join(dir, f);
       const [st, text] = await Promise.all([fs.stat(p), fs.readFile(p, "utf8")]);
-      return { id: f, name: f.replace(/\.ttr$/, ""), size: st.size, mtime: st.mtimeMs, meta: summarize(text) };
+      const name = f.replace(/\.ttr$/, "");
+      return { id: f, name, size: st.size, mtime: st.mtimeMs, meta: summarize(text), reviewed: reviewed.has(`${kind}__${name}.json`) };
     })
   );
   items.sort((a, b) => b.mtime - a.mtime);

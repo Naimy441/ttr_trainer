@@ -7,17 +7,21 @@ import { PieceType } from "@/lib/engine/pieces";
 import { ReplayPlayer, structuredCloneOpts } from "@/lib/engine/replay";
 import { randomSeed } from "@/lib/engine/rng";
 import { LiveSession, LoadedReplay } from "@/lib/game/session";
-import { BH, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost } from "@/lib/render/renderer";
+import { BH, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost, ReviewOverlay } from "@/lib/render/renderer";
 import { sfx } from "@/lib/audio/sfx";
 import { Settings, prettyCode, submitPB, loadPBs } from "@/lib/settings";
 import { fmtTime } from "@/lib/storage";
 import { bgPulse } from "./Background";
 import { Logo, MiniPiece } from "./ui";
+import ReviewPanel, { ReviewState } from "./ReviewPanel";
+import { loadReview, runReview } from "@/lib/review/client";
+import { Candidate, GameReview, RATING_META } from "@/lib/review/types";
+import { PlanStep, planAfter } from "@/lib/review/analyze";
 
 export type GameConfig =
   | { kind: "play"; mode: ModeId; source?: LoadedReplay | null }
   | { kind: "coach"; source: LoadedReplay; startPiece: number }
-  | { kind: "watch"; source: LoadedReplay; startPiece?: number };
+  | { kind: "watch"; source: LoadedReplay; startPiece?: number; review?: boolean };
 
 interface Props {
   config: GameConfig;
@@ -27,8 +31,16 @@ interface Props {
   onNavigate: (c: GameConfig) => void;
   onSaveGame: (text: string, name: string) => Promise<{ id: string } | null>;
   onWatchSaved: (id: string) => void;
+  onReviewSaved: (id: string) => void;
   onGameStart: () => void;
+  onCycleBackground: () => void;
+  bgLabel: string;
 }
+
+/** Review panel sits right of the Next queue (the player box moves to the left column in Watch). */
+const REVIEW_X = NEXT.x + NEXT.w + 16;
+const REVIEW_PW = 548;
+const REVIEW_STAGE_W = REVIEW_X + REVIEW_PW + 8;
 
 const MS = 1000 / 60;
 
@@ -154,7 +166,7 @@ function keyLabel(k: string): string {
   return m[k] ?? k;
 }
 
-export default function GameScreen({ config, settings, setSettings, onExit, onNavigate, onSaveGame, onWatchSaved, onGameStart }: Props) {
+export default function GameScreen({ config, settings, setSettings, onExit, onNavigate, onSaveGame, onWatchSaved, onReviewSaved, onGameStart, onCycleBackground, bgLabel }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const settingsRef = useRef(settings);
@@ -177,10 +189,62 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   const watchHintRef = useRef(false);
   const hudShakeRef = useRef<HTMLDivElement>(null);
   const lastStartRef = useRef<{ config: GameConfig; runId: number } | null>(null);
+  // ---------- post-game review ----------
+  const [review, setReview] = useState<ReviewState>({ status: "checking" });
+  const [reviewOpen, setReviewOpen] = useState(config.kind === "watch" && !!config.review);
+  const [showBetter, setShowBetter] = useState(true);
+  const [showPlan, setShowPlan] = useState(true);
+  const [planUi, setPlanUi] = useState<{ k: number; first: PieceType; steps: PlanStep[] } | null>(null);
+  const planCache = useRef(new Map<string, PlanStep[] | null>());
+  const reviewRef = useRef<{ state: ReviewState; open: boolean; better: boolean; plan: boolean }>({ state: review, open: reviewOpen, better: showBetter, plan: showPlan });
+  const reviewAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    reviewRef.current = { state: review, open: reviewOpen, better: showBetter, plan: showPlan };
+  }, [review, reviewOpen, showBetter, showPlan]);
 
   const isWatch = config.kind === "watch";
   const src = config.kind === "play" ? config.source ?? null : config.source;
   const mode: ModeId = config.kind === "play" && !config.source ? config.mode : src!.rep.mode;
+  const reviewWide = isWatch && reviewOpen;
+
+  // load a saved review when watching; start one right away if asked to
+  const startReview = useCallback(async () => {
+    if (config.kind !== "watch") return;
+    const ref = config.source.ref;
+    const prev = reviewRef.current.state;
+    reviewAbort.current?.abort();
+    const ac = new AbortController();
+    reviewAbort.current = ac;
+    setReviewOpen(true);
+    setReview({ status: "loading", progress: null, startedAt: performance.now() });
+    try {
+      const r = await runReview(ref.kind, ref.id, (p) => setReview((st) => (st.status === "loading" ? { ...st, progress: p } : st)), ac.signal);
+      if (!ac.signal.aborted) setReview({ status: "ready", review: r });
+    } catch (e) {
+      if (ac.signal.aborted) {
+        setReview(prev.status === "ready" ? prev : { status: "idle" });
+        return;
+      }
+      setReview({ status: "error", error: (e as Error).message });
+    }
+  }, [config]);
+
+  useEffect(() => {
+    if (config.kind !== "watch") return;
+    let alive = true;
+    const ref = config.source.ref;
+    void loadReview(ref.kind, ref.id).then((r) => {
+      if (!alive) return;
+      if (r) {
+        setReview({ status: "ready", review: r });
+        setReviewOpen(true);
+      } else if (config.review) void startReview();
+      else setReview({ status: "idle" });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [config, startReview]);
 
   // ---------- persistence ----------
   const persist = useCallback(
@@ -250,6 +314,17 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     });
   }, []);
 
+  const seekReview = useCallback(
+    (k: number) => {
+      const w = watchRef.current;
+      if (!w) return;
+      w.seekPiece(k);
+      w.playing = false;
+      syncWatch();
+    },
+    [syncWatch]
+  );
+
   // ---------- results ----------
   const finish = useCallback(
     async (s: LiveSession) => {
@@ -310,7 +385,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   // ---------- layout ----------
   useEffect(() => {
     const fit = () => {
-      const s = Math.min(window.innerWidth / LW, window.innerHeight / LH);
+      const s = Math.min(window.innerWidth / (reviewWide ? REVIEW_STAGE_W : LW), window.innerHeight / LH);
       setScale(s);
       rendRef.current?.resize(s, Math.min(2.5, window.devicePixelRatio || 1));
     };
@@ -327,7 +402,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     fit();
     window.addEventListener("resize", fit);
     return () => window.removeEventListener("resize", fit);
-  }, []);
+  }, [reviewWide]);
 
   useEffect(() => {
     const r = rendRef.current;
@@ -400,6 +475,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     let lastCount = -1;
     let lastPieceSeen = -1;
     let watchSyncT = 0;
+    let lastPlanKey = "";
     const setText = (k: string, v: string) => {
       if (hudCache.current[k] === v) return;
       hudCache.current[k] = v;
@@ -529,14 +605,62 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           const needsHold = es.piece && es.piece.type !== exp.type;
           hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot, label: hintStrong ? (needsHold ? "HOLD FIRST" : "PRO") : undefined };
         }
-      } else if (w && watchHintRef.current) {
-        const exp = w.src.analysis.placements[w.piece];
-        if (exp) hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot, label: "LANDS HERE" };
+      }
+      let reviewOverlay: ReviewOverlay | null = null;
+      if (w) {
+        const rv = reviewRef.current;
+        if (rv.open && rv.state.status === "ready") {
+          const rvw = rv.state.review;
+          const k = w.piece;
+          // look-ahead plan, computed off the frame (≈40 ms) and cached per piece
+          let plan: PlanStep[] = [];
+          const first = planFirst(rvw, k, rv.better);
+          if (first) {
+            const key = `${k}:${first.id}`;
+            const cache = planCache.current;
+            if (cache.has(key)) plan = cache.get(key) ?? [];
+            else {
+              cache.set(key, null);
+              setTimeout(() => {
+                const ww = watchRef.current;
+                if (!ww || ww.piece !== k) {
+                  cache.delete(key);
+                  return;
+                }
+                const snap = ww.src.analysis.pieceSnaps[k];
+                const em = rvw.engine[k];
+                try {
+                  cache.set(
+                    key,
+                    planAfter(
+                      snap.board,
+                      { current: snap.piece?.type ?? em.type, hold: snap.hold, queue: snap.queue },
+                      { cells: first.cells, hold: first.hold },
+                      { well: em.well, mode: ww.src.rep.mode, allow180: ww.src.rep.opts.allow180 }
+                    )
+                  );
+                } catch {
+                  cache.set(key, []);
+                }
+              }, 50);
+            }
+            const steps = cache.get(key) ?? null;
+            if (steps && (lastPlanKey !== key)) {
+              lastPlanKey = key;
+              setPlanUi({ k, first: first.type, steps });
+            }
+          }
+          reviewOverlay = buildOverlay(rvw, k, rv.better, rv.plan ? plan : []);
+        } else if (watchHintRef.current) {
+          const exp = w.src.analysis.placements[w.piece];
+          if (exp) hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot };
+        }
       }
       const cd = s?.countdownInfo(now) ?? null;
       view = {
         board: es.board,
-        piece: s && s.phase === "countdown" ? null : es.piece,
+        // while reviewing, the piece hovering at spawn only gets in the way of the annotations
+        piece: (s && s.phase === "countdown") || reviewOverlay ? null : es.piece,
         ghostY: engine.ghostY(),
         hold: es.hold,
         holdLocked: es.holdLocked,
@@ -548,6 +672,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
         countdown: cd ? { text: cd.text, p: cd.p } : null,
         showGhost: true,
         finishRows: engine.opts.mode === "40l" ? engine.opts.objectiveLines - es.stats.lines : null,
+        review: reviewOverlay,
       };
       r.draw(view, now / 1000, dt);
       const hs = hudShakeRef.current;
@@ -574,9 +699,21 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
       setText("lines", md === "40l" ? `${Math.min(40, stt.lines)}/40` : String(stt.lines));
       setText("pieces", String(stt.pieces));
       setText("pps", secs > 0.05 ? (stt.pieces / secs).toFixed(2) : "0.00");
-      setText("kpp", stt.pieces ? (stt.inputs / stt.pieces).toFixed(2) : "0.00");
-      setText("finesse", stt.pieces ? `${((stt.perfectPieces / stt.pieces) * 100).toFixed(1)}%` : "100%");
-      setText("faults", `${stt.finesseFaults} fault${stt.finesseFaults === 1 ? "" : "s"}`);
+      // Watch: read input stats from the analysed placements (a synthesized replay's live engine only sees clean inputs)
+      let inputs = stt.inputs,
+        perfect = stt.perfectPieces,
+        faults = stt.finesseFaults;
+      if (w && stt.pieces > 0) {
+        inputs = perfect = faults = 0;
+        for (const p of w.src.analysis.placements.slice(0, stt.pieces)) {
+          inputs += p.keys.length;
+          if (p.faults > 0) faults += p.faults;
+          else perfect++;
+        }
+      }
+      setText("kpp", stt.pieces ? (inputs / stt.pieces).toFixed(2) : "0.00");
+      setText("finesse", stt.pieces ? `${((perfect / stt.pieces) * 100).toFixed(1)}%` : "100%");
+      setText("faults", `${faults} fault${faults === 1 ? "" : "s"}`);
       // pace vs source replay
       const srcA = s?.source?.analysis ?? null;
       if (srcA && s && stt.pieces > 0) {
@@ -650,6 +787,25 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
         } else if (e.code === "KeyH") {
           watchHintRef.current = !watchHintRef.current;
           syncWatch();
+        } else if (e.code === "KeyR") {
+          setReviewOpen((o) => !o);
+        } else if (e.code === "KeyB") {
+          setShowBetter((b) => !b);
+        } else if (e.code === "KeyI") {
+          setShowPlan((b) => !b);
+        } else if (e.code === "KeyM") {
+          const st = reviewRef.current.state;
+          if (st.status !== "ready") return;
+          const mv = st.review.moves;
+          const bad = (i: number) => mv[i].rating === "inaccuracy" || mv[i].rating === "mistake" || mv[i].rating === "blunder";
+          const d = e.shiftKey ? -1 : 1;
+          for (let i = Math.min(w.piece, mv.length) + d; i >= 0 && i < mv.length; i += d)
+            if (bad(i)) {
+              w.seekPiece(i);
+              w.playing = false;
+              syncWatch();
+              break;
+            }
         } else if (e.code === "KeyP") {
           onNavigate({ kind: "coach", source: w.src, startPiece: w.piece });
         } else if (e.code === "Home") {
@@ -767,15 +923,15 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
       <div
         ref={stageRef}
         className="absolute left-1/2 top-1/2"
-        style={{ width: LW, height: LH, transform: `translate(-50%, -50%) scale(${scale})`, transformOrigin: "center" }}
+        style={{ width: reviewWide ? REVIEW_STAGE_W : LW, height: LH, transform: `translate(-50%, -50%) scale(${scale})`, transformOrigin: "center" }}
       >
-        <canvas ref={canvasRef} className="absolute inset-0" style={{ width: LW, height: LH }} />
+        <canvas ref={canvasRef} className="absolute left-0 top-0" style={{ width: LW, height: LH }} />
 
         {/* HUD moves with the board's bump/shake */}
         <div ref={hudShakeRef} className="absolute inset-0 will-change-transform">
 
         {/* top-left */}
-        <div className="panel absolute flex items-center text-xs" style={{ left: HOLD.x, top: BY - 44 }}>
+        <div className="panel absolute flex items-center whitespace-nowrap text-xs" style={{ left: HOLD.x + HOLD.w, top: BY - 44, transform: "translateX(-100%)" }}>
           <button className="flex items-center gap-2 border-r border-line px-2.5 py-1.5 text-dim hover:text-ink" onClick={onExit} title="Menu (Esc)">
             <Logo size={18} />
             Esc
@@ -787,6 +943,20 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
             </span>
             {src && <span className="ml-2 text-dim">{src.rep.meta.username}</span>}
           </span>
+          <button
+            className="flex items-center gap-1.5 border-l border-line px-2.5 py-1.5 text-dim hover:text-ink"
+            onClick={(e) => {
+              onCycleBackground();
+              (e.currentTarget as HTMLButtonElement).blur(); // keep Space/Enter for the game
+            }}
+            title="Next background"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+            {bgLabel}
+          </button>
         </div>
 
         {paused && (
@@ -866,10 +1036,10 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           <>
             <WatchPanel
               ui={watchUi}
-              src={(config as { source: LoadedReplay }).source}
               keysRef={keysRef}
-              x={sideX}
-              w={sideW}
+              x={HOLD.x}
+              top={HOLD.y + HOLD.h + 12}
+              w={HOLD.w}
               onToggleHint={() => {
                 watchHintRef.current = !watchHintRef.current;
                 syncWatch();
@@ -877,6 +1047,13 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
               onPractice={() => {
                 const w = watchRef.current!;
                 onNavigate({ kind: "coach", source: w.src, startPiece: w.piece });
+              }}
+              reviewOpen={reviewOpen}
+              reviewReady={review.status === "ready"}
+              onReview={() => {
+                if (reviewOpen) setReviewOpen(false);
+                else if (review.status === "idle" && config.kind === "watch" && config.source.ref.kind === "game") void startReview();
+                else setReviewOpen(true);
               }}
             />
             <WatchControls
@@ -911,12 +1088,31 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
 
         </div>
 
+        {isWatch && reviewOpen && (
+          <ReviewPanel
+            state={review}
+            piece={watchUi?.piece ?? 0}
+            own={config.kind === "watch" && config.source.ref.kind === "game"}
+            showBetter={showBetter}
+            onToggleBetter={() => setShowBetter((b) => !b)}
+            showPlan={showPlan}
+            onTogglePlan={() => setShowPlan((b) => !b)}
+            plan={planUi && planUi.k === (watchUi?.piece ?? -1) ? planUi : null}
+            onSeek={seekReview}
+            onAnalyze={() => void startReview()}
+            onCancel={() => reviewAbort.current?.abort()}
+            onClose={() => setReviewOpen(false)}
+            style={{ left: REVIEW_X, top: BY - 44, width: REVIEW_PW, height: BH + 44 + 14 + 64 }}
+          />
+        )}
+
         {result && (
           <Results
             r={result}
             onRetry={restart}
             onMenu={onExit}
             onWatch={result.savedId ? () => onWatchSaved(result.savedId!) : null}
+            onReview={result.savedId ? () => onReviewSaved(result.savedId!) : null}
             onPractice={config.kind === "coach" ? (k: number) => onNavigate({ kind: "coach", source: config.source, startPiece: k }) : null}
             retryKey={kb("retry")}
           />
@@ -1042,61 +1238,67 @@ const KEY_GRID: { k: GameKey; label: string }[] = [
 
 function WatchPanel({
   ui,
-  src,
   keysRef,
   x,
+  top,
   w,
   onToggleHint,
   onPractice,
+  reviewOpen,
+  reviewReady,
+  onReview,
 }: {
   ui: WatchUi;
-  src: LoadedReplay;
   keysRef: React.RefObject<Record<string, HTMLDivElement | null>>;
   x: number;
+  top: number;
   w: number;
   onToggleHint: () => void;
   onPractice: () => void;
+  reviewOpen: boolean;
+  reviewReady: boolean;
+  onReview: () => void;
 }) {
   return (
-    <div className="panel absolute flex flex-col" style={{ left: x, top: BY, width: w }}>
-      <div className="px-3.5 pt-3">
-        <div className="label">Player</div>
-        <div className="mt-0.5 font-display text-lg font-semibold">{src.rep.meta.username}</div>
-      </div>
-      <div className="grid grid-cols-4 gap-1 px-3.5 py-3">
+    <div className="panel absolute flex flex-col" style={{ left: x, top, width: w }}>
+      <div className="grid grid-cols-4 gap-1 p-2.5">
         {KEY_GRID.map(({ k, label }) => (
           <div
             key={k}
             ref={(el) => void (keysRef.current[k] = el)}
             data-on="0"
-            className="flex h-8 items-center justify-center rounded-[3px] border border-line font-display text-[10px] font-bold text-dim data-[on='1']:border-ink data-[on='1']:bg-ink data-[on='1']:text-[#0b0c10]"
+            className="flex h-7 items-center justify-center rounded-[3px] border border-line font-display text-[9px] font-bold text-dim data-[on='1']:border-ink data-[on='1']:bg-ink data-[on='1']:text-[#0b0c10]"
           >
             {label}
           </div>
         ))}
       </div>
       {ui.type && (
-        <div className="border-t border-line px-3.5 py-3 text-xs">
+        <div className="border-t border-line px-2.5 py-2 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="text-dim">Piece {ui.piece + 1}</span>
-            <MiniPiece type={ui.type} size={8} />
+            <MiniPiece type={ui.type} size={6} />
           </div>
-          <div className="mt-2 flex flex-wrap gap-1">
+          <div className="mt-1.5 flex min-h-[1.5em] flex-wrap gap-1">
             {ui.proKeys.map((k, i) => (
               <span key={i} className="kbd">
                 {keyLabel(k)}
               </span>
             ))}
           </div>
-          {ui.faults > 0 && <div className="mt-1.5 text-accent">{ui.faults} extra input{ui.faults > 1 ? "s" : ""}</div>}
         </div>
       )}
-      <div className="flex flex-col gap-1.5 border-t border-line p-3">
-        <button className="btn btn-sm justify-between" onClick={onToggleHint}>
-          {ui.showHint ? "Hide landing spot" : "Show landing spot"} <span className="kbd">H</span>
+      <div className="flex flex-col gap-1 border-t border-line p-2">
+        <button className="btn btn-sm justify-between" onClick={onReview}>
+          {reviewOpen ? "Hide review" : "Review"} <span className="kbd">R</span>
         </button>
-        <button className="btn btn-sm btn-primary justify-between" onClick={onPractice}>
-          Coach from here <span className="kbd !border-black/25 !text-black/60">P</span>
+        {!(reviewOpen && reviewReady) && (
+          <button className="btn btn-sm justify-between" onClick={onToggleHint}>
+            {ui.showHint ? "Hide landing" : "Landing spot"} <span className="kbd">H</span>
+          </button>
+        )}
+        <button className="btn btn-sm justify-between" onClick={onPractice}>
+          Coach here <span className="kbd">P</span>
         </button>
       </div>
     </div>
@@ -1162,6 +1364,7 @@ function Results({
   onRetry,
   onMenu,
   onWatch,
+  onReview,
   onPractice,
   retryKey,
 }: {
@@ -1169,6 +1372,7 @@ function Results({
   onRetry: () => void;
   onMenu: () => void;
   onWatch: (() => void) | null;
+  onReview: (() => void) | null;
   onPractice: ((k: number) => void) | null;
   retryKey: string;
 }) {
@@ -1202,10 +1406,11 @@ function Results({
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyC") copy();
+      else if (e.code === "KeyV" && !e.ctrlKey && !e.metaKey && onReview) onReview();
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [copy]);
+  }, [copy, onReview]);
 
   const stats: [string, string][] = [
     ["PPS", r.pps.toFixed(2)],
@@ -1274,7 +1479,22 @@ function Results({
             </div>
           ))}
         </div>
-        <div className="mt-5 flex gap-1.5">
+        {onReview && (
+          <button
+            className="group mt-4 flex w-full items-center gap-3 rounded-[3px] border border-line bg-white/[0.04] px-3 py-2.5 text-left transition-colors hover:bg-white/[0.08]"
+            onClick={onReview}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" className="text-ink" aria-hidden>
+              <path d="M12 1.5l2.3 6.6 6.7 2.4-6.7 2.4L12 19.5l-2.3-6.6L3 10.5l6.7-2.4z" />
+            </svg>
+            <span className="flex-1">
+              <span className="block text-sm font-medium">Review with Claude</span>
+              <span className="block text-[11px] text-dim">Every move rated and explained on the board</span>
+            </span>
+            <span className="kbd">V</span>
+          </button>
+        )}
+        <div className="mt-3 flex gap-1.5">
           <button className="btn btn-primary flex-1" onClick={onRetry}>
             Retry <span className="kbd !border-black/25 !text-black/60">{retryKey}</span>
           </button>
@@ -1293,4 +1513,33 @@ function Results({
       </div>
     </div>
   );
+}
+
+// ---------------- review overlay ----------------
+/** The placement the plan starts from: Claude's better move when it is shown, otherwise what was played. */
+function planFirst(r: GameReview, k: number, showBetter: boolean): Candidate | null {
+  const e = r.engine[k];
+  const m = r.moves[k];
+  if (!e || !m) return null;
+  const bc = showBetter && m.better ? e.candidates.find((c) => c.id === m.better!.candidate) : null;
+  return bc ?? e.played;
+}
+
+function buildOverlay(r: GameReview, k: number, showBetter: boolean, plan: PlanStep[]): ReviewOverlay | null {
+  const e = r.engine[k];
+  const m = r.moves[k];
+  if (!e || !m) return null;
+  const meta = RATING_META[m.rating];
+  const bc = showBetter && m.better ? e.candidates.find((c) => c.id === m.better!.candidate) : null;
+  const pm = r.moves[k - 1];
+  const fc = pm?.fix?.candidate ? e.candidates.find((c) => c.id === pm.fix!.candidate) : null;
+  return {
+    played: { cells: e.played.cells, color: meta.color, icon: meta.icon },
+    better: bc ? { cells: bc.cells, type: bc.type, label: `BETTER${bc.hold ? " · HOLD" : ""}` } : null,
+    fix: fc && !(bc && bc.id === fc.id) ? { cells: fc.cells, type: fc.type, label: `FIX${fc.hold ? " · HOLD" : ""}` } : null,
+    holes: e.newHoles,
+    plan: plan.map((p, i) => ({ type: p.type, cells: p.cells, n: i + 2 })),
+    marks: m.marks,
+    columns: m.columns,
+  };
 }

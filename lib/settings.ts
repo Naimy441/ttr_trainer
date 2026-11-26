@@ -13,7 +13,6 @@ export type BgTheme =
   | "glacier"
   | "fireflies"
   | "storm"
-  | "ember"
   | "off";
 export type BgSetting = BgTheme | "cycle";
 export const BG_THEMES: { id: BgTheme; label: string }[] = [
@@ -27,7 +26,6 @@ export const BG_THEMES: { id: BgTheme; label: string }[] = [
   { id: "lagoon", label: "Lagoon" },
   { id: "nebula", label: "Nebula" },
   { id: "glacier", label: "Glacier" },
-  { id: "ember", label: "Ember" },
 ];
 
 export interface Settings {

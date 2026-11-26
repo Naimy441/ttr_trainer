@@ -2,7 +2,7 @@
 import { Engine, EngineState, GameKey, GameOptions, Placement, RecordedEvent } from "../engine/engine";
 import { Action, cellsKey, findPath } from "../engine/finesse";
 import { spawnPos } from "../engine/pieces";
-import { Analysis, ParsedReplay, buildTTR, structuredCloneOpts, toRecorded } from "../engine/replay";
+import { Analysis, ParsedReplay, RealPieceInputs, applyRealInputs, buildTTR, structuredCloneOpts, toRecorded } from "../engine/replay";
 import { PlacementSpec, synthesize } from "../engine/synth";
 
 const FRAME_MS = 1000 / 60;
@@ -325,7 +325,13 @@ export class LiveSession {
     // Fallback: zero gravity makes every placement reachable by a calm key sequence.
     const r = synthesize(this.opts, specs) ?? synthesize(this.opts, specs, true);
     if (!r) return null;
-    return buildTTR({ opts: r.engine.opts, events: r.events, engine: r.engine, username, endReason: r.engine.s.over, synthesized: true, source });
+    // keep what was really pressed: the synthesized stream only reproduces the placements
+    const real: (RealPieceInputs | null)[] = [
+      ...this.prefix.map(() => null),
+      ...e.placements.map((p) => ({ inputs: p.inputs, optimal: p.optimal, faults: p.faults, keys: p.keys.slice(), soft: p.softDropped })),
+    ];
+    applyRealInputs(r.engine, real);
+    return buildTTR({ opts: r.engine.opts, events: r.events, engine: r.engine, username, endReason: r.engine.s.over, synthesized: true, source, real });
   }
 }
 

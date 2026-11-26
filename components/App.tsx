@@ -9,6 +9,7 @@ import { sfx } from "@/lib/audio/sfx";
 import { ModeId } from "@/lib/engine/engine";
 import { analyze, parseTTR } from "@/lib/engine/replay";
 import { LoadedReplay } from "@/lib/game/session";
+import { hasSavedReview } from "@/lib/review/client";
 import { BG_THEMES, BgTheme, DEFAULT_SETTINGS, PB, Settings, loadPBs, loadSettings, saveSettings } from "@/lib/settings";
 import { StoreKind, StoredItem, deleteReplay, downloadText, fmtTime, listReplays, readReplay, saveReplay } from "@/lib/storage";
 
@@ -40,6 +41,8 @@ export default function App() {
   const [sel, setSel] = useState(-1);
   const [cycle, setCycle] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
+  // true while the highlighted row came from mouse hover (cleared when the mouse leaves the list)
+  const selByMouse = useRef(false);
 
   useEffect(() => {
     /* eslint-disable react-hooks/set-state-in-effect */
@@ -68,6 +71,16 @@ export default function App() {
     sfx.setVolume(s.volume);
   }, []);
 
+  /** Manual "next background": advances the cycle, or steps a fixed choice to the next theme. */
+  const cycleBackground = useCallback(() => {
+    if (settings.bg === "cycle") {
+      nextBackground();
+      return;
+    }
+    const i = BG_THEMES.findIndex((t) => t.id === settings.bg);
+    setSettings({ ...settings, bg: BG_THEMES[(i + 1) % BG_THEMES.length].id });
+  }, [settings, nextBackground, setSettings]);
+
   useEffect(() => {
     sfx.setVolume(settings.volume);
   }, [settings.volume]);
@@ -93,9 +106,12 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (screen.s === "home") setPbs(loadPBs());
-  }, [screen]);
+    if (screen.s === "home") {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPbs(loadPBs());
+      void refresh(); // picks up reviews generated while away
+    }
+  }, [screen, refresh]);
 
   useEffect(() => {
     const u = () => sfx.ensure();
@@ -214,6 +230,14 @@ export default function App() {
     [openStored]
   );
 
+  const onReviewSaved = useCallback(
+    async (id: string) => {
+      const lr = await openStored("game", { id, name: id.replace(/\.ttr$/, "") });
+      if (lr) setScreen({ s: "game", config: { kind: "watch", source: lr, review: true } });
+    },
+    [openStored]
+  );
+
   useEffect(() => {
     if (screen.s === "game" || showSettings) return;
     const h = (e: KeyboardEvent) => {
@@ -223,6 +247,7 @@ export default function App() {
         if (e.code === "ArrowUp" || e.code === "KeyW" || e.code === "ArrowDown" || e.code === "KeyS") {
           e.preventDefault();
           const d = e.code === "ArrowUp" || e.code === "KeyW" ? -1 : 1;
+          selByMouse.current = false;
           if (items.length) setSel((v) => (v < 0 ? (d > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, v + d))));
           return;
         }
@@ -245,6 +270,7 @@ export default function App() {
         if (e.code === "Escape") setScreen({ s: "home" });
         else if (e.code === "KeyC" || e.code === "Enter") play({ kind: "coach", source: screen.rep, startPiece: 0 });
         else if (e.code === "KeyW") play({ kind: "watch", source: screen.rep });
+        else if (e.code === "KeyR") play({ kind: "watch", source: screen.rep, review: true });
         else if (e.code === "KeyP") play({ kind: "play", mode: screen.rep.rep.mode, source: screen.rep });
       }
     };
@@ -268,7 +294,10 @@ export default function App() {
           onNavigate={(c) => setScreen({ s: "game", config: c })}
           onSaveGame={onSaveGame}
           onWatchSaved={onWatchSaved}
+          onReviewSaved={onReviewSaved}
           onGameStart={nextBackground}
+          onCycleBackground={cycleBackground}
+          bgLabel={BG_THEMES.find((t) => t.id === bg)?.label ?? "Off"}
         />
       ) : (
         <div className="absolute inset-0 overflow-y-auto bg-black/45 scroll-thin">
@@ -310,7 +339,13 @@ export default function App() {
                 lists={lists}
                 busy={busy}
                 sel={sel}
-                setSel={setSel}
+                setSel={(n) => {
+                  selByMouse.current = true;
+                  setSel(n);
+                }}
+                onListLeave={() => {
+                  if (selByMouse.current) setSel(-1);
+                }}
                 onOpen={async (kind, it) => {
                   const lr = await openStored(kind, it);
                   if (lr) setScreen({ s: "detail", rep: lr });
@@ -319,7 +354,7 @@ export default function App() {
                   const lr = await openStored(kind, it);
                   if (!lr) return;
                   if (what === "coach") play({ kind: "coach", source: lr, startPiece: 0 });
-                  else play({ kind: "watch", source: lr });
+                  else play({ kind: "watch", source: lr, review: what === "review" });
                 }}
                 onDelete={async (kind, it) => {
                   await deleteReplay(kind, it.id);
@@ -335,6 +370,7 @@ export default function App() {
                 onBack={() => setScreen({ s: "home" })}
                 onCoach={(k) => play({ kind: "coach", source: screen.rep, startPiece: k })}
                 onWatch={(k) => play({ kind: "watch", source: screen.rep, startPiece: k })}
+                onReview={() => play({ kind: "watch", source: screen.rep, review: true })}
                 onPlay={() => play({ kind: "play", mode: screen.rep.rep.mode, source: screen.rep })}
                 onDownload={async () => downloadText(screen.rep.ref.id, await readReplay(screen.rep.ref.kind, screen.rep.ref.id))}
               />
@@ -373,8 +409,9 @@ function Home(props: {
   busy: string | null;
   sel: number;
   setSel: (n: number) => void;
+  onListLeave: () => void;
   onOpen: (k: StoreKind, it: StoredItem) => void;
-  onQuick: (k: StoreKind, it: StoredItem, what: "coach" | "watch") => void;
+  onQuick: (k: StoreKind, it: StoredItem, what: "coach" | "watch" | "review") => void;
   onDelete: (k: StoreKind, it: StoredItem) => void;
   onDownload: (k: StoreKind, it: StoredItem) => void;
   onImport: () => void;
@@ -429,7 +466,7 @@ function Home(props: {
               )}
             </div>
           ) : (
-            <div className="scroll-thin max-h-[calc(100vh-200px)] divide-y divide-line overflow-y-auto">
+            <div className="scroll-thin max-h-[calc(100vh-200px)] divide-y divide-line overflow-y-auto" onMouseLeave={props.onListLeave}>
               {items.map((it, i) => (
                 <ReplayRow
                   key={it.id}
@@ -469,7 +506,7 @@ function ReplayRow({
   onHover: () => void;
   busy: boolean;
   onOpen: (k: StoreKind, it: StoredItem) => void;
-  onQuick: (k: StoreKind, it: StoredItem, what: "coach" | "watch") => void;
+  onQuick: (k: StoreKind, it: StoredItem, what: "coach" | "watch" | "review") => void;
   onDelete: (k: StoreKind, it: StoredItem) => void;
   onDownload: (k: StoreKind, it: StoredItem) => void;
 }) {
@@ -497,9 +534,17 @@ function ReplayRow({
     >
       <span className="label w-10 shrink-0 !text-[10px]">{mode === "40l" ? "40L" : mode}</span>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium">
-          {title}
-          {m?.source && <span className="ml-2 text-dim">vs {m.source.split(" · ")[0]}</span>}
+        <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
+          <span className="truncate">
+            {title}
+            {m?.source && <span className="ml-2 text-dim">vs {m.source.split(" · ")[0]}</span>}
+          </span>
+          {it.reviewed && (
+            // right padding is 1px less than the left to cancel the trailing letter-spacing
+            <span className="shrink-0 rounded-[3px] border border-line bg-white/[0.05] pb-[2px] pl-[6px] pr-[5px] pt-[3px] font-display text-[9px] font-bold uppercase leading-none tracking-[0.12em] text-dim">
+              Reviewed
+            </span>
+          )}
         </div>
         <div className="truncate text-xs text-dim">{date ? fmtDate(date) : ""}</div>
       </div>
@@ -512,6 +557,9 @@ function ReplayRow({
         </button>
         <button className="btn btn-sm" onClick={() => onQuick(kind, it, "watch")}>
           Watch
+        </button>
+        <button className="btn btn-sm" title="Review with Claude" onClick={() => onQuick(kind, it, "review")}>
+          Review
         </button>
         <button className="btn btn-sm btn-ghost" title="Download" onClick={() => onDownload(kind, it)}>
           <DownloadIcon />
@@ -540,11 +588,13 @@ function Detail({
   onWatch,
   onPlay,
   onDownload,
+  onReview,
 }: {
   lr: LoadedReplay;
   onBack: () => void;
   onCoach: (k: number) => void;
   onWatch: (k: number) => void;
+  onReview: () => void;
   onPlay: () => void;
   onDownload: () => void;
 }) {
@@ -554,6 +604,14 @@ function Detail({
   const pl = analysis.placements;
   const timeMs = (analysis.endTime * 1000) / 60;
   const [start, setStart] = useState(0);
+  const [hasReview, setHasReview] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void hasSavedReview(lr.ref.kind, lr.ref.id).then((v) => alive && setHasReview(v));
+    return () => {
+      alive = false;
+    };
+  }, [lr.ref.kind, lr.ref.id]);
 
   const roll = useMemo(() => {
     const out: number[] = [];
@@ -647,6 +705,9 @@ function Detail({
         </button>
         <button className="btn" onClick={onPlay}>
           Play same seed <span className="kbd">P</span>
+        </button>
+        <button className="btn" onClick={onReview}>
+          {hasReview ? "Review" : "Review with Claude"} <span className="kbd">R</span>
         </button>
         <div className="flex-1" />
         <span className="num text-[11px] text-dim">

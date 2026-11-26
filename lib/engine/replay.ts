@@ -36,6 +36,18 @@ export interface ReplayMeta {
   reason?: string;
 }
 
+/**
+ * What the player really pressed for each piece. Synthesized replays (games that used undo) replay a clean
+ * input stream, so without this their finesse would always read 100%.
+ */
+export interface RealPieceInputs {
+  inputs: number;
+  optimal: number;
+  faults: number;
+  keys: GameKey[];
+  soft: boolean;
+}
+
 export interface ParsedReplay {
   id: string;
   mode: ModeId;
@@ -44,6 +56,7 @@ export interface ParsedReplay {
   endFrame: number;
   meta: ReplayMeta;
   warnings: string[];
+  real: (RealPieceInputs | null)[] | null;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -127,7 +140,13 @@ export function parseTTR(text: string, fallbackId = "replay"): ParsedReplay {
     finesseFaults: stats.finesse?.faults,
     reason: raw?.replay?.results?.gameoverreason ?? stats.gameoverreason,
   };
-  return { id: String(raw.id ?? raw._id ?? fallbackId), mode, opts, events, endFrame, meta, warnings };
+  const realRaw = options?.ttrtrain?.real;
+  const real: ParsedReplay["real"] = Array.isArray(realRaw)
+    ? realRaw.map((r: any) =>
+        Array.isArray(r) ? { inputs: num(r[0], 0), optimal: num(r[1], -1), faults: num(r[2], 0), keys: String(r[3] ?? "").split(",").filter((k) => GAME_KEYS.includes(k as GameKey)) as GameKey[], soft: !!r[4] } : null
+      )
+    : null;
+  return { id: String(raw.id ?? raw._id ?? fallbackId), mode, opts, events, endFrame, meta, warnings, real };
 }
 
 function num(v: any, d: number): number {
@@ -154,7 +173,24 @@ export function analyze(rep: ParsedReplay): Analysis {
   }
   if (!e.s.over) e.advanceTo(Math.max(e.time, rep.endFrame + 1));
   const endTime = e.s.over ? e.s.overTime : e.time;
+  if (rep.real) applyRealInputs(e, rep.real);
   return { engine: e, placements: e.placements.slice(), pieceSnaps, endTime };
+}
+
+/** Puts the player's real per-piece inputs back onto a synthesized replay's placements and stats. */
+export function applyRealInputs(e: Engine, real: (RealPieceInputs | null)[]) {
+  const st = e.s.stats;
+  for (let i = 0; i < e.placements.length; i++) {
+    const r = real[i];
+    if (!r) continue;
+    const p = e.placements[i];
+    st.inputs += r.keys.length - p.keys.length; // stats.inputs counts every keydown
+    if (p.faults > 0) st.finesseFaults -= p.faults;
+    else st.perfectPieces--;
+    if (r.faults > 0) st.finesseFaults += r.faults;
+    else st.perfectPieces++;
+    e.placements[i] = { ...p, inputs: r.inputs, optimal: r.optimal, faults: r.faults, keys: r.keys, softDropped: p.softDropped || r.soft };
+  }
 }
 
 export function structuredCloneOpts(o: GameOptions): GameOptions {
@@ -236,6 +272,8 @@ export interface ExportInput {
   username: string;
   endReason: string | null;
   synthesized?: boolean;
+  /** Real per-piece inputs to keep with a synthesized replay (null for pieces that weren't played live). */
+  real?: (RealPieceInputs | null)[];
   source?: string;
 }
 
@@ -272,7 +310,11 @@ export function buildTTR(x: ExportInput): string {
         no_szo: !!x.opts.noSzo,
         kickset: "SRS+",
         handling: { ...x.opts.handling, may20g: true },
-        ttrtrain: { synthesized: !!x.synthesized, source: x.source ?? null },
+        ttrtrain: {
+          synthesized: !!x.synthesized,
+          source: x.source ?? null,
+          ...(x.real ? { real: x.real.map((r) => (r ? [r.inputs, r.optimal, r.faults, r.keys.join(","), r.soft ? 1 : 0] : null)) } : {}),
+        },
       },
       results: {
         aggregatestats: { apm: 0, pps: st.pieces / Math.max(1e-6, timeMs / 1000), vsscore: 0 },

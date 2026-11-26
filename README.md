@@ -12,6 +12,12 @@ npm run dev   # → http://localhost:3000
 - **Coach**: the same pieces as the replay. If you place a piece anywhere other than where the pro did, it is rewound. `H` reveals the pro's spot plus the fastest key sequence, `K` places the piece for you, and `G` toggles training wheels (always show the spot). You can start from any piece (`P` in Watch, or the slider on the replay page).
 - **Play the same seed**: race the pro's splits with a live ± pace readout.
 
+## Game review (Claude)
+- **Review with Claude** from the results screen (`V`), a game row's *Review* button, the replay page (`R`), or inside Watch (`R`).
+- An engine pass first rates every placement against every reachable alternative (current and hold piece, one-piece lookahead) and detects the stacking style you are using (6-3, 9-0, …) so moves are judged against your own plan. Claude Opus 5.5 (low effort) then explains each move, picks better placements and recovery moves, and writes a summary.
+- It runs through your local **Claude Code** login (`claude -p`), not an API key. Run `claude auth login` once if you haven't. Set `CLAUDE_BIN` if `claude` isn't on the dev server's PATH.
+- In Watch, the board shows the move's rating, holes it created, the better placement (`B` toggles), recovery moves and Claude's marks. `M` / `Shift+M` jump between mistakes. Reviews are saved to `replays/reviews/`.
+
 ## Replays
 - Drop `.ttr` files anywhere (or use *Import .ttr*). They are copied to `replays/library/`.
 - Every game you play is saved as a `.ttr` file in `replays/games/` when it ends, when you retry, when you leave to the menu, or when you close the tab. This includes coach runs and runs of a loaded seed.
