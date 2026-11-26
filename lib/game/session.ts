@@ -1,0 +1,334 @@
+// Live play session: real-time clock, input recording, undo/redo, coach checking.
+import { Engine, EngineState, GameKey, GameOptions, Placement, RecordedEvent } from "../engine/engine";
+import { Action, cellsKey, findPath } from "../engine/finesse";
+import { spawnPos } from "../engine/pieces";
+import { Analysis, ParsedReplay, buildTTR, structuredCloneOpts, toRecorded } from "../engine/replay";
+import { PlacementSpec, synthesize } from "../engine/synth";
+
+const FRAME_MS = 1000 / 60;
+
+export interface LoadedReplay {
+  ref: { kind: "library" | "game"; id: string; name: string };
+  rep: ParsedReplay;
+  analysis: Analysis;
+}
+
+export interface CoachState {
+  expected: Placement[];
+  startPiece: number;
+  misses: Map<number, number>; // global piece index -> misses
+  hinted: Set<number>;
+  hintVisible: boolean;
+  firstTry: number;
+  judged: number;
+  streak: number;
+  bestStreak: number;
+}
+
+export type SessionEvent =
+  | { t: "wrong"; cells: [number, number][]; index: number }
+  | { t: "right"; cells: [number, number][]; index: number }
+  | { t: "undo" }
+  | { t: "start" }
+  | { t: "end" };
+
+export class LiveSession {
+  engine: Engine;
+  opts: GameOptions;
+  recorded: RecordedEvent[] = [];
+  phase: "countdown" | "playing" | "ended" = "countdown";
+  startPerf = 0;
+  countdownStart = 0;
+  countdownMs: number;
+  held = new Set<GameKey>();
+  undoStack: EngineState[] = [];
+  redoStack: { snap: EngineState; removed: Placement[] }[] = [];
+  dirty = false;
+  saved = false;
+  coach: CoachState | null = null;
+  source: LoadedReplay | null;
+  events: SessionEvent[] = [];
+  private judgedLocal = 0;
+  prefix: PlacementSpec[] = [];
+  undos = 0;
+  paused = false;
+  pauseAt = 0;
+  startLines = 0;
+
+  constructor(opts: GameOptions, o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; countdown: boolean }) {
+    this.opts = structuredCloneOpts(opts);
+    this.source = o.source ?? null;
+    this.engine = new Engine(this.opts);
+    const k0 = o.startPiece ?? 0;
+    if (this.source && k0 > 0) {
+      const snap = this.source.analysis.pieceSnaps[k0];
+      if (snap) {
+        this.engine.restore(snap);
+        const s = this.engine.s;
+        s.time = 0;
+        s.pieceStart = 0;
+        s.left = { held: false, das: 0 };
+        s.right = { held: false, das: 0 };
+        s.lastDir = 0;
+        s.soft = false;
+        s.gravAcc = 0;
+        s.lockTimer = 0;
+        s.holdLocked = false;
+        s.pieceInputs = 0;
+        s.pieceKeys = [];
+        s.pieceHeld = false;
+        if (s.piece) {
+          const sp = spawnPos(s.piece.type);
+          s.piece = { type: s.piece.type, x: sp.x, y: sp.y, rot: 0 };
+        }
+        this.dirty = true;
+        this.prefix = this.source.analysis.placements.slice(0, k0).map(toSpec);
+      }
+    }
+    if (o.coach && this.source) {
+      this.coach = {
+        expected: this.source.analysis.placements,
+        startPiece: k0,
+        misses: new Map(),
+        hinted: new Set(),
+        hintVisible: false,
+        firstTry: 0,
+        judged: 0,
+        streak: 0,
+        bestStreak: 0,
+      };
+    }
+    this.startLines = this.engine.s.stats.lines;
+    this.undoStack.push(this.engine.snapshot());
+    this.engine.onLock = (e) => {
+      this.undoStack.push(e.snapshot());
+      this.redoStack.length = 0;
+    };
+    this.countdownMs = o.countdown ? 1800 : 0;
+    this.countdownStart = performance.now();
+    if (!o.countdown) this.begin(performance.now());
+  }
+
+  get globalPiece(): number {
+    return this.engine.s.stats.pieces;
+  }
+
+  private begin(now: number) {
+    this.phase = "playing";
+    this.startPerf = now;
+    this.events.push({ t: "start" });
+    // keys held through the countdown are "hoisted" (DAS pre-charged)
+    for (const k of ["moveLeft", "moveRight", "softDrop"] as GameKey[]) {
+      if (this.held.has(k)) this.apply("keydown", k, 0, true);
+    }
+  }
+
+  frames(now: number): number {
+    return (now - this.startPerf) / FRAME_MS;
+  }
+
+  /** Lines cleared in this session (excludes a pro prefix when practicing mid-game). */
+  get linesThisSession(): number {
+    return this.engine.s.stats.lines - this.startLines;
+  }
+
+  pause(now: number) {
+    if (this.paused || this.phase === "ended") return;
+    if (this.phase === "playing") {
+      this.engine.advanceTo(this.frames(now));
+      this.releaseAll(now);
+      this.afterStep();
+    }
+    this.paused = true;
+    this.pauseAt = now;
+  }
+
+  resume(now: number) {
+    if (!this.paused) return;
+    const d = now - this.pauseAt;
+    this.startPerf += d;
+    this.countdownStart += d;
+    this.paused = false;
+  }
+
+  countdownInfo(now: number): { text: string; p: number; n: number } | null {
+    if (this.phase !== "countdown") return null;
+    const el = (this.paused ? this.pauseAt : now) - this.countdownStart;
+    const step = this.countdownMs / 3;
+    const n = 3 - Math.floor(el / step);
+    return { text: n === 3 ? "READY" : n === 2 ? "SET" : "GO", p: (el % step) / step, n };
+  }
+
+  tick(now: number) {
+    if (this.paused) return;
+    if (this.phase === "countdown") {
+      if (now - this.countdownStart >= this.countdownMs) this.begin(this.countdownStart + this.countdownMs);
+      return;
+    }
+    if (this.phase !== "playing") return;
+    this.engine.advanceTo(this.frames(now));
+    this.afterStep();
+  }
+
+  private apply(type: "keydown" | "keyup", key: GameKey, t: number, hoisted = false) {
+    const e = this.engine;
+    // quantize up to 0.1 frame so the recording replays bit-exactly
+    let q = Math.ceil(Math.max(t, e.time) * 10 - 1e-6) / 10;
+    if (q < e.time) q = e.time;
+    const rec = toRecorded(q, type, key, hoisted);
+    const tq = rec.frame + rec.data.subframe;
+    this.recorded.push(rec);
+    e.input(type, key, Math.max(tq, e.time), hoisted);
+  }
+
+  keyDown(key: GameKey, now: number) {
+    if (this.paused || this.held.has(key)) return;
+    this.held.add(key);
+    if (this.phase !== "playing") return;
+    this.apply("keydown", key, this.frames(now));
+    this.afterStep();
+  }
+
+  keyUp(key: GameKey, now: number) {
+    if (!this.held.has(key)) return;
+    this.held.delete(key);
+    if (this.phase !== "playing") return;
+    this.apply("keyup", key, this.frames(now));
+    this.afterStep();
+  }
+
+  releaseAll(now: number) {
+    for (const k of [...this.held]) this.keyUp(k, now);
+  }
+
+  private afterStep() {
+    const e = this.engine;
+    if (this.coach) this.judge();
+    if (e.s.over && this.phase === "playing") {
+      this.phase = "ended";
+      this.events.push({ t: "end" });
+    }
+  }
+
+  private judge() {
+    const c = this.coach!;
+    const e = this.engine;
+    while (this.judgedLocal < e.placements.length) {
+      const p = e.placements[this.judgedLocal];
+      const exp = c.expected[p.index];
+      const cells = p.cells.map((i) => [i % 10, Math.floor(i / 10)] as [number, number]);
+      if (!exp) {
+        this.judgedLocal++;
+        continue;
+      }
+      const ok = exp.type === p.type && exp.cells.join() === p.cells.join();
+      if (ok) {
+        if (!c.misses.has(p.index) && !c.hinted.has(p.index)) {
+          c.firstTry++;
+          c.streak++;
+          c.bestStreak = Math.max(c.bestStreak, c.streak);
+        }
+        c.judged++;
+        c.hintVisible = false;
+        this.judgedLocal++;
+        this.events.push({ t: "right", cells, index: p.index });
+      } else {
+        c.misses.set(p.index, (c.misses.get(p.index) ?? 0) + 1);
+        c.streak = 0;
+        const snap = this.undoStack[this.judgedLocal];
+        this.restore(snap);
+        this.undoStack.length = this.judgedLocal + 1;
+        this.dirty = true;
+        this.events.push({ t: "wrong", cells, index: p.index });
+        // engine.over may have been set by the wrong placement; restore cleared it
+        return;
+      }
+    }
+  }
+
+  private restore(snap: EngineState) {
+    this.engine.restore(snap, true, true);
+    // the physical keys still held keep their state; make sure soft drop / DAS state is coherent
+    if (this.phase === "ended" && !this.engine.s.over) this.phase = "playing";
+  }
+
+  undo(): boolean {
+    if (this.phase === "countdown") return false;
+    if (this.undoStack.length < 2) return false;
+    const cur = this.undoStack.pop()!;
+    const prev = this.undoStack[this.undoStack.length - 1];
+    this.redoStack.push({ snap: cur, removed: this.engine.placements.slice(prev.placementsLen) });
+    this.restore(prev);
+    this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
+    if (this.coach) this.coach.hintVisible = false;
+    this.dirty = true;
+    this.undos++;
+    this.events.push({ t: "undo" });
+    return true;
+  }
+
+  redo(): boolean {
+    if (!this.redoStack.length) return false;
+    const r = this.redoStack.pop()!;
+    this.undoStack.push(r.snap);
+    this.restore(r.snap);
+    this.engine.placements.push(...r.removed);
+    this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
+    this.events.push({ t: "undo" });
+    return true;
+  }
+
+  // ---------- coach helpers ----------
+  expectedNow(): Placement | null {
+    if (!this.coach) return null;
+    return this.coach.expected[this.globalPiece] ?? null;
+  }
+
+  hintPath(): Action[] | null {
+    const exp = this.expectedNow();
+    const p = this.engine.s.piece;
+    if (!exp || !p) return null;
+    const key = cellsKey(exp.type, exp.x, exp.y, exp.rot);
+    if (p.type !== exp.type) {
+      const sp = spawnPos(exp.type);
+      return findPath(this.engine.s.board, exp.type, { ...sp, rot: 0 }, key);
+    }
+    return findPath(this.engine.s.board, p.type, { x: p.x, y: p.y, rot: p.rot }, key);
+  }
+
+  autoPlace(): boolean {
+    const exp = this.expectedNow();
+    if (!exp || this.phase !== "playing" || !this.coach) return false;
+    this.coach.hinted.add(this.globalPiece);
+    this.dirty = true;
+    const ok = this.engine.forcePlace(exp.type, exp.x, exp.y, exp.rot, exp.spin !== "none");
+    this.afterStep();
+    return ok;
+  }
+
+  revealHint() {
+    if (!this.coach || !this.expectedNow()) return;
+    this.coach.hintVisible = true;
+    this.coach.hinted.add(this.globalPiece);
+  }
+
+  // ---------- export ----------
+  exportTTR(username: string): string | null {
+    const e = this.engine;
+    if (e.s.stats.pieces - (this.coach?.startPiece ?? 0) <= 0 && !this.prefix.length) return null;
+    if (e.placements.length === 0) return null;
+    const source = this.source ? `${this.source.rep.meta.username} · ${this.source.ref.name}` : undefined;
+    if (!this.dirty) {
+      return buildTTR({ opts: this.opts, events: this.recorded, engine: e, username, endReason: e.s.over, source });
+    }
+    const specs = [...this.prefix, ...e.placements.map(toSpec)];
+    // Fallback: zero gravity makes every placement reachable by a calm key sequence.
+    const r = synthesize(this.opts, specs) ?? synthesize(this.opts, specs, true);
+    if (!r) return null;
+    return buildTTR({ opts: r.engine.opts, events: r.events, engine: r.engine, username, endReason: r.engine.s.over, synthesized: true, source });
+  }
+}
+
+export function toSpec(p: Placement): PlacementSpec {
+  return { type: p.type, key: cellsKey(p.type, p.x, p.y, p.rot), held: p.held, lockTime: p.lockTime };
+}

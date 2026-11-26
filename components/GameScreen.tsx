@@ -1,0 +1,1296 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GameKey, GameOptions, ModeId, modeOptions } from "@/lib/engine/engine";
+import { ACTION_LABEL, Action } from "@/lib/engine/finesse";
+import { PieceType } from "@/lib/engine/pieces";
+import { ReplayPlayer, structuredCloneOpts } from "@/lib/engine/replay";
+import { randomSeed } from "@/lib/engine/rng";
+import { LiveSession, LoadedReplay } from "@/lib/game/session";
+import { BH, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost } from "@/lib/render/renderer";
+import { sfx } from "@/lib/audio/sfx";
+import { Settings, prettyCode, submitPB, loadPBs } from "@/lib/settings";
+import { fmtTime } from "@/lib/storage";
+import { bgPulse } from "./Background";
+import { Logo, MiniPiece } from "./ui";
+
+export type GameConfig =
+  | { kind: "play"; mode: ModeId; source?: LoadedReplay | null }
+  | { kind: "coach"; source: LoadedReplay; startPiece: number }
+  | { kind: "watch"; source: LoadedReplay; startPiece?: number };
+
+interface Props {
+  config: GameConfig;
+  settings: Settings;
+  setSettings: (s: Settings) => void;
+  onExit: () => void;
+  onNavigate: (c: GameConfig) => void;
+  onSaveGame: (text: string, name: string) => Promise<{ id: string } | null>;
+  onWatchSaved: (id: string) => void;
+  onGameStart: () => void;
+}
+
+const MS = 1000 / 60;
+
+interface ResultData {
+  mode: ModeId;
+  reason: string;
+  timeMs: number;
+  pieces: number;
+  pps: number;
+  kpp: number;
+  finesse: number;
+  faults: number;
+  lines: number;
+  score: number;
+  holds: number;
+  quads: number;
+  tspins: number;
+  maxCombo: number;
+  maxB2B: number;
+  pb: boolean;
+  prevPb: number | null;
+  proTimeMs: number | null;
+  proName: string | null;
+  coach: null | { accuracy: number; firstTry: number; judged: number; misses: [number, number][]; bestStreak: number };
+  savedId: string | null;
+}
+
+interface CoachUi {
+  piece: number;
+  total: number;
+  firstTry: number;
+  judged: number;
+  streak: number;
+  missesHere: number;
+  hintVisible: boolean;
+  expType: PieceType | null;
+  needsHold: boolean;
+  path: Action[] | null;
+  proKeys: string[];
+  done: boolean;
+}
+
+interface WatchUi {
+  playing: boolean;
+  speed: number;
+  piece: number;
+  total: number;
+  showHint: boolean;
+  path: Action[] | null;
+  proKeys: string[];
+  faults: number;
+  type: PieceType | null;
+  end: number;
+}
+
+class WatchCtl {
+  player: ReplayPlayer;
+  t = 0;
+  playing = true;
+  speed = 1;
+  end: number;
+  src: LoadedReplay;
+  constructor(src: LoadedReplay, startPiece = 0) {
+    this.src = src;
+    this.end = src.analysis.endTime;
+    this.player = new ReplayPlayer(src.rep, this.end);
+    if (startPiece > 0) this.seekPiece(startPiece);
+  }
+  update(dt: number) {
+    if (!this.playing) return;
+    this.t = Math.min(this.end, this.t + dt * 60 * this.speed);
+    this.player.playTo(this.t);
+    if (this.t >= this.end) this.playing = false;
+  }
+  seek(t: number) {
+    this.t = Math.max(0, Math.min(this.end, t));
+    this.player.seek(this.t);
+  }
+  get piece() {
+    return this.player.engine.s.stats.pieces;
+  }
+  seekPiece(k: number) {
+    const pl = this.src.analysis.placements;
+    k = Math.max(0, Math.min(pl.length, k));
+    this.seek(k <= 0 ? 0 : pl[k - 1].lockTime + 0.0005);
+  }
+  held(): Set<GameKey> {
+    const h = new Set<GameKey>();
+    for (const ev of this.src.rep.events) {
+      if (ev.t > this.t) break;
+      if (ev.type === "keydown") h.add(ev.key);
+      else h.delete(ev.key);
+    }
+    return h;
+  }
+}
+
+function makeOpts(config: GameConfig, settings: Settings): GameOptions {
+  if (config.kind === "play" && !config.source) return modeOptions(config.mode, randomSeed(), settings.handling);
+  const src = config.source!;
+  const o = structuredCloneOpts(src.rep.opts);
+  o.handling = { ...settings.handling };
+  return o;
+}
+
+function splitTime(ms: number): [string, string] {
+  const f = fmtTime(ms);
+  const i = f.indexOf(".");
+  return i < 0 ? [f, ""] : [f.slice(0, i), f.slice(i)];
+}
+
+function keyLabel(k: string): string {
+  const m: Record<string, string> = {
+    moveLeft: "←",
+    moveRight: "→",
+    softDrop: "↓",
+    hardDrop: "⤓",
+    rotateCW: "↻",
+    rotateCCW: "↺",
+    rotate180: "180",
+    hold: "H",
+  };
+  return m[k] ?? k;
+}
+
+export default function GameScreen({ config, settings, setSettings, onExit, onNavigate, onSaveGame, onWatchSaved, onGameStart }: Props) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const settingsRef = useRef(settings);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+  const sessRef = useRef<LiveSession | null>(null);
+  const watchRef = useRef<WatchCtl | null>(null);
+  const rendRef = useRef<Renderer | null>(null);
+  const hudRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const hudCache = useRef<Record<string, string>>({});
+  const scrubRef = useRef<HTMLInputElement>(null);
+  const keysRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const [result, setResult] = useState<ResultData | null>(null);
+  const [coachUi, setCoachUi] = useState<CoachUi | null>(null);
+  const [watchUi, setWatchUi] = useState<WatchUi | null>(null);
+  const [runId, setRunId] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [scale, setScale] = useState(1);
+  const watchHintRef = useRef(false);
+  const hudShakeRef = useRef<HTMLDivElement>(null);
+  const lastStartRef = useRef<{ config: GameConfig; runId: number } | null>(null);
+
+  const isWatch = config.kind === "watch";
+  const src = config.kind === "play" ? config.source ?? null : config.source;
+  const mode: ModeId = config.kind === "play" && !config.source ? config.mode : src!.rep.mode;
+
+  // ---------- persistence ----------
+  const persist = useCallback(
+    async (s: LiveSession | null): Promise<string | null> => {
+      if (!s || s.saved) return null;
+      s.saved = true;
+      if (s.linesThisSession <= 0) return null; // nothing worth keeping
+      const text = s.exportTTR(settingsRef.current.username || "player");
+      if (!text) return null;
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+      const kindTag = s.coach ? "coach" : s.source ? "seed" : "play";
+      const t = s.engine.s.over ? s.engine.s.overTime : s.engine.time;
+      const res = s.opts.mode === "blitz" ? `${s.engine.s.stats.score}pts` : fmtTime(t * MS).replace(":", "m").replace(".", "s");
+      const name = `${s.opts.mode}_${kindTag}_${stamp}_${res}`;
+      const r = await onSaveGame(text, name);
+      return r?.id ?? null;
+    },
+    [onSaveGame]
+  );
+
+  // ---------- coach ui sync ----------
+  const syncCoach = useCallback(() => {
+    const s = sessRef.current;
+    if (!s?.coach) {
+      setCoachUi(null);
+      return;
+    }
+    const c = s.coach;
+    const k = s.globalPiece;
+    const exp = c.expected[k] ?? null;
+    const cur = s.engine.s.piece;
+    const path = c.hintVisible ? s.hintPath() : null;
+    setCoachUi({
+      piece: k,
+      total: c.expected.length,
+      firstTry: c.firstTry,
+      judged: c.judged,
+      streak: c.streak,
+      missesHere: c.misses.get(k) ?? 0,
+      hintVisible: c.hintVisible,
+      expType: exp?.type ?? null,
+      needsHold: !!exp && !!cur && cur.type !== exp.type,
+      path,
+      proKeys: exp?.keys ?? [],
+      done: !exp,
+    });
+  }, []);
+
+  const syncWatch = useCallback(() => {
+    const w = watchRef.current;
+    if (!w) return;
+    const k = w.piece;
+    const pl = w.src.analysis.placements[k];
+    setWatchUi({
+      playing: w.playing,
+      speed: w.speed,
+      piece: k,
+      total: w.src.analysis.placements.length,
+      showHint: watchHintRef.current,
+      path: null,
+      proKeys: pl?.keys ?? [],
+      faults: pl?.faults ?? 0,
+      type: pl?.type ?? null,
+      end: w.end,
+    });
+  }, []);
+
+  // ---------- results ----------
+  const finish = useCallback(
+    async (s: LiveSession) => {
+      const e = s.engine;
+      const st = e.s.stats;
+      const t = e.s.overTime;
+      const timeMs = t * MS;
+      const reason = e.s.over ?? "retry";
+      let pb = false;
+      const pbs = loadPBs();
+      const prevPb = pbs[s.opts.mode]?.value ?? null;
+      const completed = (s.opts.mode === "40l" && reason === "clear") || (s.opts.mode === "blitz" && reason === "timeup");
+      if (completed && !s.coach && s.undos === 0) {
+        pb = submitPB(s.opts.mode, s.opts.mode === "40l" ? timeMs : st.score, s.opts.mode === "40l");
+        if (pb && prevPb !== null) sfx.personalBest();
+      }
+      const proPl = s.source?.analysis.placements;
+      const c = s.coach;
+      const data: ResultData = {
+        mode: s.opts.mode,
+        reason,
+        timeMs,
+        pieces: st.pieces,
+        pps: st.pieces / Math.max(0.001, timeMs / 1000),
+        kpp: st.inputs / Math.max(1, st.pieces),
+        finesse: (st.perfectPieces / Math.max(1, st.pieces)) * 100,
+        faults: st.finesseFaults,
+        lines: st.lines,
+        score: st.score,
+        holds: st.holds,
+        quads: st.quads,
+        tspins: st.tspins,
+        maxCombo: Math.max(0, st.maxCombo),
+        maxB2B: Math.max(0, st.maxB2B),
+        pb: pb && prevPb !== null,
+        prevPb,
+        proTimeMs: s.source ? s.source.analysis.endTime * MS : null,
+        proName: s.source?.rep.meta.username ?? null,
+        coach: c
+          ? {
+              accuracy: (c.firstTry / Math.max(1, c.judged)) * 100,
+              firstTry: c.firstTry,
+              judged: c.judged,
+              misses: [...c.misses.entries()].sort((a, b) => b[1] - a[1]),
+              bestStreak: c.bestStreak,
+            }
+          : null,
+        savedId: null,
+      };
+      void proPl;
+      setResult(data);
+      const id = await persist(s);
+      setResult((r) => (r ? { ...r, savedId: id ?? "" } : r));
+    },
+    [persist]
+  );
+
+  // ---------- layout ----------
+  useEffect(() => {
+    const fit = () => {
+      const s = Math.min(window.innerWidth / LW, window.innerHeight / LH);
+      setScale(s);
+      rendRef.current?.resize(s, Math.min(2.5, window.devicePixelRatio || 1));
+    };
+    if (!rendRef.current && canvasRef.current) {
+      const r = new Renderer(canvasRef.current);
+      const cs = getComputedStyle(document.documentElement);
+      const disp = cs.getPropertyValue("--font-display-face").trim();
+      const sans = cs.getPropertyValue("--font-geist-sans").trim();
+      r.displayFont = disp || sans || "sans-serif";
+      r.font = sans || "sans-serif";
+      r.onPulse = (k) => bgPulse(k * 0.6);
+      rendRef.current = r;
+    }
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, []);
+
+  useEffect(() => {
+    const r = rendRef.current;
+    if (!r) return;
+    r.opts = {
+      ghost: settings.ghost,
+      grid: settings.grid,
+      particles: settings.particles,
+      bump: settings.boardBump,
+      actionText: settings.actionText,
+      textSide: settings.actionTextSide,
+    };
+  }, [settings.ghost, settings.grid, settings.particles, settings.boardBump, settings.actionText, settings.actionTextSide]);
+
+  // ---------- main session lifecycle ----------
+  useEffect(() => {
+    const st = settingsRef.current;
+    rendRef.current?.clearEffects();
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setResult(null);
+    setPaused(false);
+    if (config.kind === "watch") {
+      watchRef.current = new WatchCtl(config.source, config.startPiece ?? 0);
+      sessRef.current = null;
+      syncWatch();
+    } else {
+      const opts = makeOpts(config, st);
+      sessRef.current = new LiveSession(opts, {
+        source: src,
+        coach: config.kind === "coach",
+        startPiece: config.kind === "coach" ? config.startPiece : 0,
+        countdown: st.countdown,
+      });
+      watchRef.current = null;
+      syncCoach();
+      // once per game (dev StrictMode runs effects twice)
+      const startKey = { config, runId };
+      const prev = lastStartRef.current;
+      if (!prev || prev.config !== config || prev.runId !== runId) onGameStart();
+      lastStartRef.current = startKey;
+    }
+    const sessAtStart = sessRef.current;
+    return () => {
+      if (sessAtStart && !sessAtStart.saved && sessAtStart.engine.placements.length > 0) void persist(sessAtStart);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config, runId]);
+
+  // closing / reloading the tab still saves the game in progress
+  useEffect(() => {
+    const h = () => {
+      const s = sessRef.current;
+      if (s && !s.saved && s.engine.placements.length > 0) void persist(s);
+    };
+    window.addEventListener("pagehide", h);
+    return () => window.removeEventListener("pagehide", h);
+  }, [persist]);
+
+  const restart = useCallback(() => {
+    const s = sessRef.current;
+    if (s && !s.saved && s.engine.placements.length > 0) void persist(s);
+    if (s) s.saved = true;
+    setRunId((x) => x + 1);
+  }, [persist]);
+
+  // ---------- frame loop ----------
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+    let lastCount = -1;
+    let lastPieceSeen = -1;
+    let watchSyncT = 0;
+    const setText = (k: string, v: string) => {
+      if (hudCache.current[k] === v) return;
+      hudCache.current[k] = v;
+      const el = hudRefs.current[k];
+      if (el) el.textContent = v;
+    };
+
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      const r = rendRef.current;
+      if (!r) return;
+      const st = settingsRef.current;
+      const s = sessRef.current;
+      const w = watchRef.current;
+      let view: RenderView | null = null;
+      const engine = s ? s.engine : w ? w.player.engine : null;
+      if (!engine) return;
+
+      if (s) {
+        const cd = s.countdownInfo(now);
+        if (cd && cd.n !== lastCount) {
+          lastCount = cd.n;
+          sfx.countdown(cd.n === 1 ? 0 : cd.n);
+        }
+        s.tick(now);
+      } else if (w) {
+        w.update(dt);
+        watchSyncT += dt;
+        if (w.piece !== lastPieceSeen || watchSyncT > 0.25) {
+          watchSyncT = 0;
+          lastPieceSeen = w.piece;
+          syncWatch();
+        }
+        const sc = scrubRef.current;
+        if (sc) {
+          if (document.activeElement !== sc) sc.value = String(w.t);
+          sc.style.setProperty("--fill", `${(Number(sc.value) / Math.max(1e-6, w.end)) * 100}%`);
+        }
+      }
+
+      // fx → renderer + audio
+      let hardThisBatch = false;
+      const p0 = engine.s.piece;
+      for (const f of engine.fx) {
+        r.handleFx(f, now / 1000);
+        switch (f.t) {
+          case "move":
+            sfx.move(p0 ? (p0.x - 4) / 5 : 0);
+            break;
+          case "wall":
+            sfx.wall(f.dir);
+            break;
+          case "rotate":
+            sfx.rotate(f.spin);
+            break;
+          case "rotateFail":
+            sfx.rotateFail();
+            break;
+          case "hold":
+            sfx.hold();
+            break;
+          case "softdrop":
+            sfx.softdrop();
+            break;
+          case "harddrop":
+            hardThisBatch = true;
+            sfx.harddrop(f.dist, p0 ? (p0.x - 4) / 5 : 0);
+            break;
+          case "lock":
+            if (!hardThisBatch) sfx.lock();
+            break;
+          case "clear":
+            sfx.clear(f.lines, f.spin, f.b2b, f.combo, f.pc);
+            break;
+          case "levelup":
+            sfx.levelup();
+            break;
+          case "end":
+            if (f.reason === "topout") sfx.topout();
+            else sfx.finish();
+            break;
+        }
+      }
+      engine.fx.length = 0;
+
+      // session events
+      if (s) {
+        let coachChanged = false;
+        for (const ev of s.events) {
+          if (ev.t === "wrong") {
+            r.wrong(ev.cells);
+            sfx.coachWrong();
+            const c = s.coach!;
+            const auto = st.coachAutoHint;
+            if (auto > 0 && (c.misses.get(ev.index) ?? 0) >= auto) s.revealHint();
+            coachChanged = true;
+          } else if (ev.t === "right") {
+            r.good(ev.cells);
+            sfx.coachRight();
+            coachChanged = true;
+          } else if (ev.t === "undo") {
+            sfx.undo();
+            coachChanged = true;
+            setResult(null);
+          } else if (ev.t === "end") {
+            void finish(s);
+          }
+        }
+        s.events.length = 0;
+        if (s.coach && (coachChanged || s.globalPiece !== lastPieceSeen)) {
+          lastPieceSeen = s.globalPiece;
+          syncCoach();
+        }
+      }
+
+      // view
+      const es = engine.s;
+      const grounded = es.piece ? engine.dropDistance() === 0 : false;
+      let hint: HintGhost | null = null;
+      let hintStrong = false;
+      if (s?.coach) {
+        const exp = s.expectedNow();
+        if (exp && (s.coach.hintVisible || st.coachGhost)) {
+          hintStrong = s.coach.hintVisible;
+          const needsHold = es.piece && es.piece.type !== exp.type;
+          hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot, label: hintStrong ? (needsHold ? "HOLD FIRST" : "PRO") : undefined };
+        }
+      } else if (w && watchHintRef.current) {
+        const exp = w.src.analysis.placements[w.piece];
+        if (exp) hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot, label: "LANDS HERE" };
+      }
+      const cd = s?.countdownInfo(now) ?? null;
+      view = {
+        board: es.board,
+        piece: s && s.phase === "countdown" ? null : es.piece,
+        ghostY: engine.ghostY(),
+        hold: es.hold,
+        holdLocked: es.holdLocked,
+        next: es.queue.slice(0, engine.opts.nextCount),
+        lockProgress: grounded ? Math.min(1, es.lockTimer / engine.opts.lockDelay) : 0,
+        hint,
+        hintStrong,
+        dim: es.over ? 1 : 0,
+        countdown: cd ? { text: cd.text, p: cd.p } : null,
+        showGhost: true,
+        finishRows: engine.opts.mode === "40l" ? engine.opts.objectiveLines - es.stats.lines : null,
+      };
+      r.draw(view, now / 1000, dt);
+      const hs = hudShakeRef.current;
+      if (hs) hs.style.transform = `translate3d(${r.bump.x.toFixed(2)}px, ${r.bump.y.toFixed(2)}px, 0)`;
+
+      // HUD
+      const t = es.over ? es.overTime : es.time;
+      const stt = es.stats;
+      const secs = (t * MS) / 1000;
+      const md = engine.opts.mode;
+      if (md === "blitz") {
+        const rem = Math.max(0, engine.opts.timeLimit - t) * MS;
+        const [a, b] = splitTime(rem);
+        setText("time", a);
+        setText("timems", b);
+        setText("score", stt.score.toLocaleString());
+        setText("level", String(stt.level));
+      } else {
+        const [a, b] = splitTime(t * MS);
+        setText("time", a);
+        setText("timems", b);
+        setText("score", stt.score.toLocaleString());
+      }
+      setText("lines", md === "40l" ? `${Math.min(40, stt.lines)}/40` : String(stt.lines));
+      setText("pieces", String(stt.pieces));
+      setText("pps", secs > 0.05 ? (stt.pieces / secs).toFixed(2) : "0.00");
+      setText("kpp", stt.pieces ? (stt.inputs / stt.pieces).toFixed(2) : "0.00");
+      setText("finesse", stt.pieces ? `${((stt.perfectPieces / stt.pieces) * 100).toFixed(1)}%` : "100%");
+      setText("faults", `${stt.finesseFaults} fault${stt.finesseFaults === 1 ? "" : "s"}`);
+      // pace vs source replay
+      const srcA = s?.source?.analysis ?? null;
+      if (srcA && s && stt.pieces > 0) {
+        const pro = srcA.placements[stt.pieces - 1];
+        if (pro) {
+          const myT = es.over ? es.overTime : (s.engine.placements[s.engine.placements.length - 1]?.lockTime ?? t);
+          const d = ((myT - pro.lockTime) * MS) / 1000;
+          setText("pace", `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(2)}`);
+          const el = hudRefs.current["pace"];
+          if (el) el.style.color = d <= 0 ? "#9be7b0" : "#f4a3ad";
+        }
+      }
+      // watch: keys overlay
+      if (w) {
+        const held = w.held();
+        for (const k of Object.keys(keysRef.current)) {
+          const el = keysRef.current[k];
+          if (el) el.dataset.on = held.has(k as GameKey) ? "1" : "0";
+        }
+        setText("wtime", `${fmtTime(w.t * MS)} / ${fmtTime(w.end * MS)}`);
+      }
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [finish, syncCoach, syncWatch]);
+
+  // ---------- keyboard ----------
+  useEffect(() => {
+    const codeMap = () => {
+      const m = new Map<string, string>();
+      const keys = settingsRef.current.keys;
+      for (const [action, codes] of Object.entries(keys)) for (const c of codes) m.set(c, action);
+      return m;
+    };
+    let map = codeMap();
+    let mapFor = settingsRef.current.keys;
+
+    const down = (e: KeyboardEvent) => {
+      if (settingsRef.current.keys !== mapFor) {
+        mapFor = settingsRef.current.keys;
+        map = codeMap();
+      }
+      sfx.ensure();
+      const now = performance.now();
+      const w = watchRef.current;
+      const s = sessRef.current;
+      if (e.code === "Escape") {
+        e.preventDefault();
+        onExit();
+        return;
+      }
+      if (w) {
+        if (e.repeat && e.code !== "ArrowLeft" && e.code !== "ArrowRight") return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (w.t >= w.end) w.seek(0);
+          w.playing = !w.playing;
+          syncWatch();
+        } else if (e.code === "ArrowRight" || e.code === "ArrowLeft") {
+          e.preventDefault();
+          const d = e.code === "ArrowRight" ? 1 : -1;
+          if (e.shiftKey) w.seek(w.t + d * 120);
+          else w.seekPiece(w.piece + d);
+          w.playing = false;
+          syncWatch();
+        } else if (e.code === "Comma" || e.code === "Period") {
+          const speeds = [0.1, 0.25, 0.5, 1, 1.5, 2, 4];
+          const i = speeds.indexOf(w.speed);
+          w.speed = speeds[Math.max(0, Math.min(speeds.length - 1, (i < 0 ? 3 : i) + (e.code === "Period" ? 1 : -1)))];
+          syncWatch();
+        } else if (e.code === "KeyH") {
+          watchHintRef.current = !watchHintRef.current;
+          syncWatch();
+        } else if (e.code === "KeyP") {
+          onNavigate({ kind: "coach", source: w.src, startPiece: w.piece });
+        } else if (e.code === "Home") {
+          w.seek(0);
+          syncWatch();
+        }
+        return;
+      }
+      if (!s) return;
+      if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ") {
+        e.preventDefault();
+        if (e.shiftKey) s.redo();
+        else s.undo();
+        syncCoach();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.code === "KeyY") {
+        e.preventDefault();
+        s.redo();
+        syncCoach();
+        return;
+      }
+      if (e.metaKey) return;
+      const action = map.get(e.code);
+      if (e.code === "KeyP" && !action && !e.repeat) {
+        if (s.paused) s.resume(now);
+        else s.pause(now);
+        setPaused(s.paused);
+        return;
+      }
+      if (s.paused && action !== "retry") return;
+      if (!action) {
+        if (s.coach && e.code === "KeyK" && !e.repeat) {
+          s.autoPlace();
+          syncCoach();
+        } else if (s.coach && e.code === "KeyG" && !e.repeat) {
+          setSettings({ ...settingsRef.current, coachGhost: !settingsRef.current.coachGhost });
+        }
+        return;
+      }
+      e.preventDefault();
+      if (e.repeat) return;
+      if (action === "retry") {
+        restart();
+        return;
+      }
+      if (action === "hint") {
+        if (s.coach) {
+          if (s.coach.hintVisible) s.coach.hintVisible = false;
+          else {
+            s.revealHint();
+            sfx.hint();
+          }
+          syncCoach();
+        }
+        return;
+      }
+      s.keyDown(action as GameKey, now);
+    };
+    const up = (e: KeyboardEvent) => {
+      const s = sessRef.current;
+      if (!s) return;
+      const action = map.get(e.code);
+      if (!action || action === "retry" || action === "hint") return;
+      e.preventDefault();
+      s.keyUp(action as GameKey, performance.now());
+    };
+    const blur = () => {
+      const s = sessRef.current;
+      if (s && !s.paused && s.phase !== "ended") {
+        s.pause(performance.now());
+        setPaused(true);
+      }
+      const w = watchRef.current;
+      if (w?.playing) {
+        w.playing = false;
+        syncWatch();
+      }
+    };
+    const vis = () => {
+      if (document.hidden) blur();
+    };
+    document.addEventListener("visibilitychange", vis);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", vis);
+    };
+  }, [onExit, onNavigate, restart, setSettings, syncCoach, syncWatch]);
+
+  // ---------- HUD rows ----------
+  const rows = useMemo(() => {
+    const r: { k: string; label: string; sub?: string }[] = [];
+    if (mode === "blitz") {
+      r.push({ k: "score", label: "Score" }, { k: "level", label: "Level" }, { k: "lines", label: "Lines" });
+    } else {
+      r.push({ k: "lines", label: "Lines" });
+      if (mode === "zen") r.push({ k: "score", label: "Score" });
+    }
+    r.push({ k: "pieces", label: "Pieces", sub: "pps" }, { k: "kpp", label: "KPP" }, { k: "finesse", label: "Finesse" });
+    return r;
+  }, [mode]);
+
+  const k = settings.keys;
+  const kb = (a: keyof Settings["keys"]) => (k[a]?.[0] ? prettyCode(k[a][0]) : "—");
+  const sideX = NEXT.x + NEXT.w + 16;
+  const sideW = LW - sideX - 10;
+
+  return (
+    <div className="fixed inset-0 overflow-hidden">
+      <div
+        ref={stageRef}
+        className="absolute left-1/2 top-1/2"
+        style={{ width: LW, height: LH, transform: `translate(-50%, -50%) scale(${scale})`, transformOrigin: "center" }}
+      >
+        <canvas ref={canvasRef} className="absolute inset-0" style={{ width: LW, height: LH }} />
+
+        {/* HUD moves with the board's bump/shake */}
+        <div ref={hudShakeRef} className="absolute inset-0 will-change-transform">
+
+        {/* top-left */}
+        <div className="panel absolute flex items-center text-xs" style={{ left: HOLD.x, top: BY - 44 }}>
+          <button className="flex items-center gap-2 border-r border-line px-2.5 py-1.5 text-dim hover:text-ink" onClick={onExit} title="Menu (Esc)">
+            <Logo size={18} />
+            Esc
+          </button>
+          <span className="px-2.5 py-1.5">
+            <span className="label !text-[10px] !text-ink">
+              {mode === "40l" ? "40L" : mode}
+              {config.kind === "coach" ? " · Coach" : config.kind === "watch" ? " · Replay" : src ? " · Seed" : ""}
+            </span>
+            {src && <span className="ml-2 text-dim">{src.rep.meta.username}</span>}
+          </span>
+        </div>
+
+        {paused && (
+          <div className="anim-fade absolute flex justify-center" style={{ left: BX, width: BW, top: BY + BH + 14 }}>
+            <span className="panel px-3 py-1.5 text-xs">
+              <span className="label !text-[10px] !text-ink">Paused</span>
+              <span className="ml-2 text-dim">
+                press <span className="kbd">P</span> to resume
+              </span>
+            </span>
+          </div>
+        )}
+
+        {/* stats */}
+        <div className="panel absolute px-3.5 py-3" style={{ left: HOLD.x, width: HOLD.w, bottom: LH - (BY + BH) }}>
+          <div className="flex flex-col gap-1.5">
+            {rows.map((row) => (
+              <div key={row.k} className="flex items-baseline justify-between gap-2">
+                <span className="label !text-[10px]">{row.label}</span>
+                <span className="num text-[15px] text-ink">
+                  <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current[row.k] = el)}>0</span>
+                  {row.sub === "pps" && (
+                    <span className="ml-1.5 text-[11px] text-dim">
+                      <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pps"] = el)} />
+                      /s
+                    </span>
+                  )}
+                </span>
+              </div>
+            ))}
+            {src && config.kind !== "watch" && (
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="label !text-[10px]">vs pro</span>
+                <span className="num text-[15px]" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pace"] = el)}>
+                  —
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="mt-3 border-t border-line pt-2.5">
+            <div className="label !text-[10px]">{mode === "blitz" ? "Remaining" : "Time"}</div>
+            <div className="num whitespace-nowrap text-[32px] leading-none text-white">
+              <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["time"] = el)}>0:00</span>
+              <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["timems"] = el)} className="text-[17px] text-white/60">
+                .000
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {config.kind === "coach" && coachUi && (
+          <CoachPanel
+            ui={coachUi}
+            settings={settings}
+            x={sideX}
+            w={sideW}
+            hintKey={kb("hint")}
+            onHint={() => {
+              const s = sessRef.current;
+              if (!s?.coach) return;
+              if (s.coach.hintVisible) s.coach.hintVisible = false;
+              else {
+                s.revealHint();
+                sfx.hint();
+              }
+              syncCoach();
+            }}
+            onAuto={() => {
+              sessRef.current?.autoPlace();
+              syncCoach();
+            }}
+            onGhost={() => setSettings({ ...settings, coachGhost: !settings.coachGhost })}
+          />
+        )}
+
+        {isWatch && watchUi && (
+          <>
+            <WatchPanel
+              ui={watchUi}
+              src={(config as { source: LoadedReplay }).source}
+              keysRef={keysRef}
+              x={sideX}
+              w={sideW}
+              onToggleHint={() => {
+                watchHintRef.current = !watchHintRef.current;
+                syncWatch();
+              }}
+              onPractice={() => {
+                const w = watchRef.current!;
+                onNavigate({ kind: "coach", source: w.src, startPiece: w.piece });
+              }}
+            />
+            <WatchControls
+              ui={watchUi}
+              scrubRef={scrubRef}
+              timeRef={(el: HTMLSpanElement | null) => void (hudRefs.current["wtime"] = el)}
+              ctl={{
+                toggle: () => {
+                  const w = watchRef.current!;
+                  if (w.t >= w.end) w.seek(0);
+                  w.playing = !w.playing;
+                  syncWatch();
+                },
+                step: (d: number) => {
+                  const w = watchRef.current!;
+                  w.seekPiece(w.piece + d);
+                  w.playing = false;
+                  syncWatch();
+                },
+                seek: (t: number) => {
+                  watchRef.current!.seek(t);
+                  syncWatch();
+                },
+                speed: (v: number) => {
+                  watchRef.current!.speed = v;
+                  syncWatch();
+                },
+              }}
+            />
+          </>
+        )}
+
+        </div>
+
+        {result && (
+          <Results
+            r={result}
+            onRetry={restart}
+            onMenu={onExit}
+            onWatch={result.savedId ? () => onWatchSaved(result.savedId!) : null}
+            onPractice={config.kind === "coach" ? (k: number) => onNavigate({ kind: "coach", source: config.source, startPiece: k }) : null}
+            retryKey={kb("retry")}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- coach panel ----------------
+function CoachPanel({
+  ui,
+  settings,
+  x,
+  w,
+  hintKey,
+  onHint,
+  onAuto,
+  onGhost,
+}: {
+  ui: CoachUi;
+  settings: Settings;
+  x: number;
+  w: number;
+  hintKey: string;
+  onHint: () => void;
+  onAuto: () => void;
+  onGhost: () => void;
+}) {
+  const acc = ui.judged ? Math.round((ui.firstTry / ui.judged) * 100) : null;
+  return (
+    <div className="panel absolute flex flex-col" style={{ left: x, top: BY, width: w }}>
+      <div className="flex items-baseline justify-between px-3.5 pt-3">
+        <span className="label">Coach</span>
+        <span className="num text-xs text-dim">
+          {Math.min(ui.piece + 1, ui.total)}/{ui.total}
+        </span>
+      </div>
+      <div className="mx-3.5 mt-2 h-[2px] bg-white/10">
+        <div className="h-full bg-ink transition-all duration-300" style={{ width: `${(Math.min(ui.piece, ui.total) / Math.max(1, ui.total)) * 100}%` }} />
+      </div>
+      <div className="grid grid-cols-2 px-3.5 py-3">
+        <div>
+          <div className="label !text-[10px]">First try</div>
+          <div className="num text-xl">{acc === null ? "—" : `${acc}%`}</div>
+        </div>
+        <div>
+          <div className="label !text-[10px]">Streak</div>
+          <div className="num text-xl">{ui.streak}</div>
+        </div>
+      </div>
+
+      <div className={`border-t border-line px-3.5 py-3 ${ui.missesHere ? "bg-rose-500/[0.08]" : ""}`}>
+        {ui.done ? (
+          <div className="text-xs text-dim">Past the end of the replay. Keep playing freely.</div>
+        ) : (
+          <>
+            <div className="flex items-center justify-between text-xs">
+              <span className={ui.missesHere ? "text-rose-300" : "text-dim"}>
+                {ui.missesHere ? `Missed ×${ui.missesHere}` : "Next placement"}
+              </span>
+              {ui.expType && <MiniPiece type={ui.expType} size={9} />}
+            </div>
+            {ui.hintVisible && (
+              <div className="anim-fade mt-2.5 space-y-1.5 text-xs">
+                {ui.needsHold && <div className="text-accent">Hold first</div>}
+                {settings.coachKeys && ui.path && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="w-12 text-dim">fastest</span>
+                    {ui.needsHold && <span className="kbd">H</span>}
+                    {ui.path.map((a, i) => (
+                      <span key={i} className="kbd">
+                        {ACTION_LABEL[a]}
+                      </span>
+                    ))}
+                    <span className="kbd">⤓</span>
+                  </div>
+                )}
+                {ui.proKeys.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="w-12 text-dim">pro</span>
+                    {ui.proKeys.map((k, i) => (
+                      <span key={i} className="kbd">
+                        {keyLabel(k)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="mt-3 flex gap-1.5">
+              <button className="btn btn-sm flex-1" onClick={onHint}>
+                {ui.hintVisible ? "Hide" : "Hint"} <span className="kbd">{hintKey}</span>
+              </button>
+              <button className="btn btn-sm flex-1" onClick={onAuto}>
+                Place <span className="kbd">K</span>
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+      <button className="flex items-center justify-between border-t border-line px-3.5 py-2.5 text-xs text-dim hover:text-ink" onClick={onGhost}>
+        <span>
+          Always show spot <span className="kbd ml-1">G</span>
+        </span>
+        <span className={`h-2.5 w-2.5 rounded-[2px] border ${settings.coachGhost ? "border-ink bg-ink" : "border-white/30"}`} />
+      </button>
+    </div>
+  );
+}
+
+// ---------------- watch ----------------
+const KEY_GRID: { k: GameKey; label: string }[] = [
+  { k: "hold", label: "HOLD" },
+  { k: "rotateCCW", label: "↺" },
+  { k: "rotate180", label: "180" },
+  { k: "rotateCW", label: "↻" },
+  { k: "moveLeft", label: "←" },
+  { k: "softDrop", label: "↓" },
+  { k: "moveRight", label: "→" },
+  { k: "hardDrop", label: "DROP" },
+];
+
+function WatchPanel({
+  ui,
+  src,
+  keysRef,
+  x,
+  w,
+  onToggleHint,
+  onPractice,
+}: {
+  ui: WatchUi;
+  src: LoadedReplay;
+  keysRef: React.RefObject<Record<string, HTMLDivElement | null>>;
+  x: number;
+  w: number;
+  onToggleHint: () => void;
+  onPractice: () => void;
+}) {
+  return (
+    <div className="panel absolute flex flex-col" style={{ left: x, top: BY, width: w }}>
+      <div className="px-3.5 pt-3">
+        <div className="label">Player</div>
+        <div className="mt-0.5 font-display text-lg font-semibold">{src.rep.meta.username}</div>
+      </div>
+      <div className="grid grid-cols-4 gap-1 px-3.5 py-3">
+        {KEY_GRID.map(({ k, label }) => (
+          <div
+            key={k}
+            ref={(el) => void (keysRef.current[k] = el)}
+            data-on="0"
+            className="flex h-8 items-center justify-center rounded-[3px] border border-line font-display text-[10px] font-bold text-dim data-[on='1']:border-ink data-[on='1']:bg-ink data-[on='1']:text-[#0b0c10]"
+          >
+            {label}
+          </div>
+        ))}
+      </div>
+      {ui.type && (
+        <div className="border-t border-line px-3.5 py-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-dim">Piece {ui.piece + 1}</span>
+            <MiniPiece type={ui.type} size={8} />
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1">
+            {ui.proKeys.map((k, i) => (
+              <span key={i} className="kbd">
+                {keyLabel(k)}
+              </span>
+            ))}
+          </div>
+          {ui.faults > 0 && <div className="mt-1.5 text-accent">{ui.faults} extra input{ui.faults > 1 ? "s" : ""}</div>}
+        </div>
+      )}
+      <div className="flex flex-col gap-1.5 border-t border-line p-3">
+        <button className="btn btn-sm justify-between" onClick={onToggleHint}>
+          {ui.showHint ? "Hide landing spot" : "Show landing spot"} <span className="kbd">H</span>
+        </button>
+        <button className="btn btn-sm btn-primary justify-between" onClick={onPractice}>
+          Coach from here <span className="kbd !border-black/25 !text-black/60">P</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function WatchControls({
+  ui,
+  scrubRef,
+  timeRef,
+  ctl,
+}: {
+  ui: WatchUi;
+  scrubRef: React.RefObject<HTMLInputElement | null>;
+  timeRef: (el: HTMLSpanElement | null) => void;
+  ctl: { toggle: () => void; step: (d: number) => void; seek: (t: number) => void; speed: (v: number) => void };
+}) {
+  const speeds = [0.25, 0.5, 1, 2, 4];
+  return (
+    <div className="panel absolute flex flex-col gap-2 px-3 py-2.5" style={{ left: BX - 40, width: BW + 80, top: BY + BH + 14 }}>
+      <input
+        ref={scrubRef}
+        type="range"
+        className="slider"
+        min={0}
+        max={ui.end}
+        step={0.1}
+        defaultValue={0}
+        onInput={(e) => ctl.seek(Number((e.target as HTMLInputElement).value))}
+      />
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1">
+          <button className="btn btn-sm btn-ghost" onClick={() => ctl.step(-1)} title="Previous piece (←)">
+            ◀
+          </button>
+          <button className="btn btn-sm w-12" onClick={ctl.toggle} title="Play / pause (Space)">
+            {ui.playing ? "❚❚" : "▶"}
+          </button>
+          <button className="btn btn-sm btn-ghost" onClick={() => ctl.step(1)} title="Next piece (→)">
+            ▶
+          </button>
+          <span className="num ml-2 whitespace-nowrap text-[11px] text-dim" ref={timeRef} />
+        </div>
+        <div className="flex items-center">
+          {speeds.map((s) => (
+            <button
+              key={s}
+              onClick={() => ctl.speed(s)}
+              className={`num px-1.5 py-0.5 text-[11px] ${ui.speed === s ? "text-ink" : "text-dim hover:text-ink"}`}
+            >
+              {s}×
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- results ----------------
+function Results({
+  r,
+  onRetry,
+  onMenu,
+  onWatch,
+  onPractice,
+  retryKey,
+}: {
+  r: ResultData;
+  onRetry: () => void;
+  onMenu: () => void;
+  onWatch: (() => void) | null;
+  onPractice: ((k: number) => void) | null;
+  retryKey: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timed = r.mode === "40l" && r.reason === "clear";
+  const title = r.reason === "clear" ? "Cleared" : r.reason === "timeup" ? "Time" : "Topped out";
+  const copyText = r.mode === "blitz" ? String(r.score) : fmtTime(r.timeMs);
+  const [main, ms] = timed ? splitTime(r.timeMs) : [r.mode === "blitz" ? r.score.toLocaleString() : `${r.lines} lines`, ""];
+  const copy = useCallback(() => {
+    const done = () => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    };
+    const fallback = () => {
+      const ta = document.createElement("textarea");
+      ta.value = copyText;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (ok) done();
+      return ok;
+    };
+    try {
+      fallback();
+    } catch {}
+    navigator.clipboard?.writeText(copyText).then(done, () => {});
+  }, [copyText]);
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.code === "KeyC") copy();
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [copy]);
+
+  const stats: [string, string][] = [
+    ["PPS", r.pps.toFixed(2)],
+    ["KPP", r.kpp.toFixed(2)],
+    ["Finesse", `${r.finesse.toFixed(1)}%`],
+    ["Pieces", String(r.pieces)],
+    ["Holds", String(r.holds)],
+    [r.mode === "blitz" ? "Lines" : "Score", r.mode === "blitz" ? String(r.lines) : r.score.toLocaleString()],
+  ];
+  return (
+    <div className="absolute" style={{ left: BX + 8, width: BW - 16, top: BY + BH / 2, transform: "translateY(-50%)" }}>
+      <div className="panel anim-in w-full !bg-[rgba(13,14,19,0.97)] p-5">
+        <div className="flex items-center justify-between">
+          <span className="label">{title}</span>
+          {r.pb && <span className="label !text-accent">New PB</span>}
+        </div>
+        <button className="group mt-2 flex items-baseline gap-3 text-left" onClick={copy} title="Copy (Ctrl/⌘+C)">
+          <span className="num text-[46px] leading-none text-white">
+            {main}
+            {ms && <span className="text-[24px] text-white/55">{ms}</span>}
+          </span>
+          <span className="text-xs text-dim group-hover:text-ink">{copied ? "Copied" : "Copy"}</span>
+        </button>
+        {(r.prevPb !== null && !r.pb && timed) || (r.proTimeMs !== null && r.proName && timed) ? (
+          <div className="num mt-2 space-y-0.5 text-xs text-dim">
+            {r.prevPb !== null && !r.pb && timed && (
+              <div>
+                PB {fmtTime(r.prevPb)} (+{((r.timeMs - r.prevPb) / 1000).toFixed(3)})
+              </div>
+            )}
+            {r.proTimeMs !== null && r.proName && timed && (
+              <div>
+                {r.proName} {fmtTime(r.proTimeMs)} ({r.timeMs <= r.proTimeMs ? "−" : "+"}
+                {(Math.abs(r.timeMs - r.proTimeMs) / 1000).toFixed(2)})
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {r.coach && (
+          <div className="mt-4 border-t border-line pt-3">
+            <div className="flex items-baseline justify-between text-sm">
+              <span className="text-dim">First-try accuracy</span>
+              <span className="num">{r.coach.accuracy.toFixed(0)}%</span>
+            </div>
+            {r.coach.misses.length > 0 && onPractice && (
+              <div className="mt-2.5">
+                <div className="mb-1.5 text-[11px] text-dim">Most missed. Click to drill from there.</div>
+                <div className="flex flex-wrap gap-1">
+                  {r.coach.misses.slice(0, 8).map(([k, n]) => (
+                    <button key={k} className="btn btn-sm num" onClick={() => onPractice(Math.max(0, k))}>
+                      #{k + 1} <span className="text-rose-300">×{n}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="mt-4 grid grid-cols-3 gap-y-2.5 border-t border-line pt-3">
+          {stats.map(([l, v]) => (
+            <div key={l}>
+              <div className="label !text-[10px]">{l}</div>
+              <div className="num text-sm">{v}</div>
+            </div>
+          ))}
+        </div>
+        <div className="mt-5 flex gap-1.5">
+          <button className="btn btn-primary flex-1" onClick={onRetry}>
+            Retry <span className="kbd !border-black/25 !text-black/60">{retryKey}</span>
+          </button>
+          {onWatch && (
+            <button className="btn" onClick={onWatch}>
+              Watch
+            </button>
+          )}
+          <button className="btn" onClick={onMenu}>
+            Menu
+          </button>
+        </div>
+        <div className="mt-2.5 truncate text-[11px] text-dim">
+          {r.savedId === null ? "Saving replay…" : r.savedId ? `Saved to replays/games/${r.savedId}` : "Not saved (no lines cleared)"}
+        </div>
+      </div>
+    </div>
+  );
+}

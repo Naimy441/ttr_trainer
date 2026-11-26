@@ -1,0 +1,174 @@
+import { DEFAULT_HANDLING, GameKey, Handling } from "./engine/engine";
+
+export type Action = GameKey | "retry" | "menu" | "undo" | "redo" | "hint";
+
+export type BgTheme =
+  | "dusk"
+  | "aurora"
+  | "abyss"
+  | "nebula"
+  | "daybreak"
+  | "blossom"
+  | "lagoon"
+  | "glacier"
+  | "fireflies"
+  | "storm"
+  | "ember"
+  | "off";
+export type BgSetting = BgTheme | "cycle";
+export const BG_THEMES: { id: BgTheme; label: string }[] = [
+  { id: "dusk", label: "Dusk" },
+  { id: "daybreak", label: "Daybreak" },
+  { id: "fireflies", label: "Fireflies" },
+  { id: "abyss", label: "Abyss" },
+  { id: "blossom", label: "Blossom" },
+  { id: "storm", label: "Storm" },
+  { id: "aurora", label: "Aurora" },
+  { id: "lagoon", label: "Lagoon" },
+  { id: "nebula", label: "Nebula" },
+  { id: "glacier", label: "Glacier" },
+  { id: "ember", label: "Ember" },
+];
+
+export interface Settings {
+  handling: Handling;
+  keys: Record<GameKey | "retry" | "hint", string[]>;
+  volume: number; // 0..1
+  bg: BgSetting;
+  bgIntensity: number; // 0..1
+  particles: number; // 0..1
+  boardBump: boolean;
+  ghost: number; // 0..1
+  grid: number; // 0..1
+  countdown: boolean;
+  actionText: boolean;
+  actionTextSide: "left" | "right";
+  username: string;
+  coachAutoHint: number; // misses before auto hint, 0 = never
+  coachGhost: boolean; // always show pro ghost
+  coachKeys: boolean; // show optimal key sequence with hints
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  handling: { ...DEFAULT_HANDLING },
+  keys: {
+    moveLeft: ["ArrowLeft"],
+    moveRight: ["ArrowRight"],
+    softDrop: ["ArrowDown"],
+    hardDrop: ["Space"],
+    rotateCW: ["ArrowUp", "KeyX"],
+    rotateCCW: ["KeyZ"],
+    rotate180: ["KeyA"],
+    hold: ["KeyC", "ShiftLeft"],
+    retry: ["KeyR"],
+    hint: ["KeyH"],
+  },
+  volume: 0.7,
+  bg: "cycle",
+  bgIntensity: 0.85,
+  particles: 1,
+  boardBump: true,
+  ghost: 0.5,
+  grid: 0.5,
+  countdown: true,
+  actionText: true,
+  actionTextSide: "left",
+  username: "player",
+  coachAutoHint: 3,
+  coachGhost: false,
+  coachKeys: true,
+};
+
+const KEY = "ttrtrain.settings.v1";
+
+export function loadSettings(): Settings {
+  if (typeof window === "undefined") return DEFAULT_SETTINGS;
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const p = JSON.parse(raw);
+    if (p.bg && p.bg !== "cycle" && p.bg !== "off" && !BG_THEMES.some((t) => t.id === p.bg)) p.bg = "cycle";
+    return {
+      ...DEFAULT_SETTINGS,
+      ...p,
+      handling: { ...DEFAULT_SETTINGS.handling, ...(p.handling ?? {}) },
+      keys: { ...DEFAULT_SETTINGS.keys, ...(p.keys ?? {}) },
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export function saveSettings(s: Settings) {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(s));
+  } catch {}
+}
+
+export const KEY_LABELS: Record<GameKey | "retry" | "hint", string> = {
+  moveLeft: "Move left",
+  moveRight: "Move right",
+  softDrop: "Soft drop",
+  hardDrop: "Hard drop",
+  rotateCW: "Rotate clockwise",
+  rotateCCW: "Rotate counter-clockwise",
+  rotate180: "Rotate 180°",
+  hold: "Hold",
+  retry: "Retry",
+  hint: "Coach hint",
+};
+
+export function prettyCode(code: string): string {
+  const map: Record<string, string> = {
+    ArrowLeft: "←",
+    ArrowRight: "→",
+    ArrowUp: "↑",
+    ArrowDown: "↓",
+    Space: "Space",
+    ShiftLeft: "L-Shift",
+    ShiftRight: "R-Shift",
+    ControlLeft: "L-Ctrl",
+    ControlRight: "R-Ctrl",
+    AltLeft: "L-Alt",
+    AltRight: "R-Alt",
+    MetaLeft: "L-Cmd",
+    MetaRight: "R-Cmd",
+    Enter: "Enter",
+    Backspace: "Bksp",
+    Tab: "Tab",
+    CapsLock: "Caps",
+    Escape: "Esc",
+  };
+  if (map[code]) return map[code];
+  if (code.startsWith("Key")) return code.slice(3);
+  if (code.startsWith("Digit")) return code.slice(5);
+  if (code.startsWith("Numpad")) return "Num " + code.slice(6);
+  return code;
+}
+
+// Personal bests
+export interface PB {
+  value: number; // ms for 40l, score for blitz
+  date: string;
+}
+const PB_KEY = "ttrtrain.pb.v1";
+export function loadPBs(): Record<string, PB> {
+  if (typeof window === "undefined") return {};
+  try {
+    return JSON.parse(localStorage.getItem(PB_KEY) ?? "{}");
+  } catch {
+    return {};
+  }
+}
+export function submitPB(mode: string, value: number, lowerIsBetter: boolean): boolean {
+  const pbs = loadPBs();
+  const cur = pbs[mode];
+  const better = !cur || (lowerIsBetter ? value < cur.value : value > cur.value);
+  if (better) {
+    pbs[mode] = { value, date: new Date().toISOString() };
+    try {
+      localStorage.setItem(PB_KEY, JSON.stringify(pbs));
+    } catch {}
+  }
+  return better;
+}
