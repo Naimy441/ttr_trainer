@@ -107,4 +107,5 @@ Coordinates: columns c1..c10 left to right, rows r1 (floor) upward. Cells are wr
 - fix: for mistakes/blunders (and inaccuracies that leave a lasting problem), explain how to repair the damage starting with the very next piece. If one of the next piece's alternatives (shown in its section) is the repair move, put its letter in candidate; otherwise null.
 - marks: optional cells to highlight on the board before the move (holes created, problem cells, target spots). Use only rows 1–20 and columns 1–10. Keep to at most 4 and give each a 1–3 word label.
 - columns: optional column highlights (the well to keep open, a column to keep clear, an overstacked column).
+- Refer to pieces as #N (e.g. #42) and to ranges as #N-M (e.g. #42-44); the app turns these into links, so use exactly this form and never "piece 42" or "moves 42 to 44".
 - Plain text only: no markdown, no emoji.`;

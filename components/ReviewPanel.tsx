@@ -99,6 +99,41 @@ export default function ReviewPanel({
   );
 }
 
+/** Renders text with every "#N" (and both ends of "#N-M") turned into a link that jumps to that move. */
+function MoveText({ text, onSeek, max }: { text: string; onSeek: (k: number) => void; max: number }) {
+  // "#N", plus the end of a range "#N-M" / "#N–M" (with or without the second #)
+  const parts = text.split(/(#\d+|(?<=#\d+ ?[-–] ?)\d+)/);
+  return (
+    <>
+      {parts.map((p, i) => {
+        const m = /^#?(\d+)$/.exec(p);
+        const k = m ? Number(m[1]) - 1 : -1;
+        if (k < 0 || k >= max) return p;
+        return (
+          <span
+            key={i}
+            role="link"
+            tabIndex={0}
+            className="num cursor-pointer text-[#9db8ff] underline decoration-dotted underline-offset-2 hover:text-white"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSeek(k);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.stopPropagation();
+                onSeek(k);
+              }
+            }}
+          >
+            {p}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
 function Spark() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" className="text-ink" aria-hidden>
@@ -123,7 +158,6 @@ function Idle({ own, onAnalyze }: { own: boolean; onAnalyze: () => void }) {
       <button className="btn btn-primary mt-1 h-10" onClick={onAnalyze}>
         <Spark /> Analyze with Claude
       </button>
-      <div className="text-[11px] text-dim">Runs Claude Opus 5.5 (low effort) through your local Claude Code login. Takes a minute or two and is saved with the replay.</div>
     </div>
   );
 }
@@ -139,10 +173,10 @@ function Loading({ p, startedAt, onCancel }: { p: ReviewProgress | null; started
   const done = p?.done ?? 0;
   const est = p && p.stage !== "engine" ? Math.min(0.97, 0.05 + 0.9 * ((done + Math.min(0.9, p.chars / (total * 9000))) / total)) : Math.min(0.05, secs / 40);
   const steps = [
-    { label: "Engine scan", sub: "every reachable placement, style detection", state: p && p.stage !== "engine" ? "done" : "active" },
+    { label: "Engine scan", sub: "", state: p && p.stage !== "engine" ? "done" : "active" },
     {
       label: "Claude review",
-      sub: p && p.stage !== "engine" ? `${done} of ${total} sections · ${(p.chars / 1000).toFixed(1)}k chars written` : "waiting",
+      sub: p && p.stage !== "engine" ? `${done} of ${total} sections` : "",
       state: p?.stage === "done" ? "done" : p && p.stage === "ai" ? "active" : "todo",
     },
   ];
@@ -165,7 +199,7 @@ function Loading({ p, startedAt, onCancel }: { p: ReviewProgress | null; started
             />
             <div>
               <div className="text-sm">{s.label}</div>
-              <div className="text-xs text-dim">{s.sub}</div>
+              {s.sub && <div className="text-xs text-dim">{s.sub}</div>}
             </div>
           </div>
         ))}
@@ -510,7 +544,7 @@ function MoveCard({
         <span className="num text-[11px] text-dim">{facts.join(" · ")}</span>
       </div>
       {m.comment ? (
-        <p className="mt-2.5 text-[15px] leading-relaxed text-ink/95">{m.comment}</p>
+        <p className="mt-2.5 text-[15px] leading-relaxed text-ink/95"><MoveText text={m.comment} onSeek={onSeek} max={review.engine.length} /></p>
       ) : (
         <p className="mt-2 text-[13px] text-dim">No AI comment for this piece.</p>
       )}
@@ -536,7 +570,7 @@ function MoveCard({
               <span className="ml-1 text-[11px] text-dim">{showBetter && m.better ? "after the better move" : "after this move"}</span>
             </div>
           )}
-          {m.idea && <div className="mt-2 text-[14px] leading-relaxed text-ink/90">{m.idea}</div>}
+          {m.idea && <div className="mt-2 text-[14px] leading-relaxed text-ink/90"><MoveText text={m.idea} onSeek={onSeek} max={review.engine.length} /></div>}
         </div>
       )}
       {m.better && better && (
@@ -550,7 +584,7 @@ function MoveCard({
               {showBetter ? "Hide on board" : "Show on board"} <span className="kbd">B</span>
             </button>
           </div>
-          <div className="mt-1 text-[14px] leading-relaxed text-ink/90">{m.better.why}</div>
+          <div className="mt-1 text-[14px] leading-relaxed text-ink/90"><MoveText text={m.better.why} onSeek={onSeek} max={review.engine.length} /></div>
         </div>
       )}
       {m.fix && (
@@ -563,7 +597,7 @@ function MoveCard({
               </button>
             )}
           </div>
-          <div className="mt-1 text-[14px] leading-relaxed text-ink/90">{m.fix.how}</div>
+          <div className="mt-1 text-[14px] leading-relaxed text-ink/90"><MoveText text={m.fix.how} onSeek={onSeek} max={review.engine.length} /></div>
         </div>
       )}
     </div>
@@ -578,12 +612,13 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
   };
   const date = useMemo(() => new Date(review.createdAt), [review.createdAt]);
   if (!s) return <div className="p-4 text-sm text-dim">No summary available.</div>;
+  const T = (t: string) => <MoveText text={t} onSeek={go} max={review.engine.length} />;
   return (
     <div className="scroll-thin min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4 text-[14.5px] leading-relaxed">
-      <p className="text-ink/95">{s.overview}</p>
+      <p className="text-ink/95">{T(s.overview)}</p>
 
       <Section title="Style">
-        <p className="text-ink/90">{s.style.verdict}</p>
+        <p className="text-ink/90">{T(s.style.verdict)}</p>
       </Section>
 
       <div className="grid grid-cols-1 gap-3">
@@ -592,7 +627,7 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
             {s.strengths.map((x, i) => (
               <li key={i} className="flex gap-2">
                 <span className="text-[#81b64c]">+</span>
-                <span className="text-ink/90">{x}</span>
+                <span className="text-ink/90">{T(x)}</span>
               </li>
             ))}
           </ul>
@@ -602,7 +637,7 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
             {s.weaknesses.map((x, i) => (
               <li key={i} className="flex gap-2">
                 <span className="text-[#ffa459]">−</span>
-                <span className="text-ink/90">{x}</span>
+                <span className="text-ink/90">{T(x)}</span>
               </li>
             ))}
           </ul>
@@ -622,7 +657,7 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
                       <span className="num mr-1.5 text-dim">#{km.piece + 1}</span>
                       {km.title}
                     </span>
-                    <span className="block text-[13px] text-dim">{km.note}</span>
+                    <span className="block text-[13px] text-dim">{T(km.note)}</span>
                   </span>
                 </button>
               );
@@ -640,7 +675,7 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
                   #{p.from + 1}–{p.to + 1}
                 </span>
                 <span className="font-medium">{p.title}</span>
-                <span className="block text-[13px] text-dim">{p.note}</span>
+                <span className="block text-[13px] text-dim">{T(p.note)}</span>
               </button>
             ))}
           </div>
@@ -653,7 +688,7 @@ function Summary({ review, onSeek, onMoves, onAnalyze }: { review: GameReview; o
             {s.drills.map((d, i) => (
               <div key={i}>
                 <div className="font-medium">{d.title}</div>
-                <div className="text-[13px] text-dim">{d.detail}</div>
+                <div className="text-[13px] text-dim">{T(d.detail)}</div>
               </div>
             ))}
           </div>
