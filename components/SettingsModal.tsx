@@ -238,6 +238,7 @@ export default function SettingsModal({
               />
               <Toggle label="Training wheels" hint="Always show a faint outline of where the pro put each piece." value={settings.coachGhost} onChange={(v) => setSettings({ ...settings, coachGhost: v })} />
               <Toggle label="Show key sequence in hints" hint="The fastest inputs (finesse) to reach the pro's spot." value={settings.coachKeys} onChange={(v) => setSettings({ ...settings, coachKeys: v })} />
+              <Toggle label="Finesse mode" hint="Any piece placed with more key presses than needed is reset, and the right keys are shown. Toggle in game with F." value={settings.finesseMode} onChange={(v) => setSettings({ ...settings, finesseMode: v })} />
             </div>
           )}
         </div>

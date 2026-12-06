@@ -25,7 +25,25 @@ export interface CoachState {
   bestStreak: number;
 }
 
+export interface FinesseMiss {
+  type: Placement["type"];
+  x: number;
+  y: number;
+  rot: number;
+  cells: [number, number][];
+  /** keys actually pressed for this piece (after its last hold) */
+  pressed: string[];
+  inputs: number;
+  optimal: number;
+  softDropped: boolean;
+  /** minimal sequence without 180s (what the finesse count is measured against) */
+  path: Action[];
+  /** shorter sequence using 180, when one exists */
+  path180: Action[] | null;
+}
+
 export type SessionEvent =
+  | { t: "finesse"; miss: FinesseMiss }
   | { t: "wrong"; cells: [number, number][]; index: number }
   | { t: "right"; cells: [number, number][]; index: number }
   | { t: "undo" }
@@ -54,6 +72,11 @@ export class LiveSession {
   paused = false;
   pauseAt = 0;
   startLines = 0;
+  /** Finesse mode: placements made with extra inputs are rejected and reset. */
+  finesse = false;
+  finesseResets = 0;
+  finesseMiss: FinesseMiss | null = null;
+  private finesseChecked = 0;
 
   constructor(opts: GameOptions, o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; countdown: boolean }) {
     this.opts = structuredCloneOpts(opts);
@@ -203,6 +226,8 @@ export class LiveSession {
 
   private afterStep() {
     const e = this.engine;
+    if (this.finesse) this.checkFinesse();
+    else this.finesseChecked = e.placements.length;
     if (this.coach) this.judge();
     if (e.s.over && this.phase === "playing") {
       this.phase = "ended";
@@ -246,8 +271,65 @@ export class LiveSession {
     }
   }
 
+  /** Rejects any new placement that took more key presses than needed and resets the piece. */
+  private checkFinesse() {
+    const e = this.engine;
+    this.finesseChecked = Math.min(this.finesseChecked, e.placements.length);
+    while (this.finesseChecked < e.placements.length) {
+      const i = this.finesseChecked;
+      const p = e.placements[i];
+      const miss = this.finesseFault(p);
+      if (!miss) {
+        this.finesseChecked++;
+        this.finesseMiss = null;
+        continue;
+      }
+      this.restore(this.undoStack[i]);
+      this.undoStack.length = i + 1;
+      this.redoStack.length = 0;
+      this.judgedLocal = Math.min(this.judgedLocal, i);
+      this.dirty = true;
+      this.finesseResets++;
+      this.finesseMiss = miss;
+      this.events.push({ t: "finesse", miss });
+      return;
+    }
+  }
+
+  private finesseFault(p: Placement): FinesseMiss | null {
+    const snap = this.undoStack[this.finesseChecked];
+    if (!snap) return null;
+    const key = cellsKey(p.type, p.x, p.y, p.rot);
+    // Like the stat: 180 is optional, so the target count is measured without it.
+    const path = findPath(snap.board, p.type, null, key, { allow180: false, allowSoft: false });
+    if (!path) return null; // needs a soft drop (tuck / spin): nothing to judge
+    const lastHold = p.keys.lastIndexOf("hold");
+    const pressed = p.keys.slice(lastHold + 1);
+    const inputs = pressed.filter((k) => k !== "softDrop" && k !== "hardDrop").length;
+    if (inputs <= path.length && !p.softDropped) return null;
+    let path180: Action[] | null = null;
+    if (this.opts.allow180) {
+      const p180 = findPath(snap.board, p.type, null, key, { allow180: true, allowSoft: false });
+      if (p180 && p180.length < path.length) path180 = p180;
+    }
+    return {
+      type: p.type,
+      x: p.x,
+      y: p.y,
+      rot: p.rot,
+      cells: p.cells.map((c) => [c % 10, Math.floor(c / 10)] as [number, number]),
+      pressed,
+      inputs,
+      optimal: path.length,
+      softDropped: p.softDropped,
+      path,
+      path180,
+    };
+  }
+
   private restore(snap: EngineState) {
     this.engine.restore(snap, true, true);
+    this.engine.resetActive();
     // the physical keys still held keep their state; make sure soft drop / DAS state is coherent
     if (this.phase === "ended" && !this.engine.s.over) this.phase = "playing";
   }
@@ -261,6 +343,8 @@ export class LiveSession {
     this.restore(prev);
     this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
     if (this.coach) this.coach.hintVisible = false;
+    this.finesseChecked = Math.min(this.finesseChecked, this.engine.placements.length);
+    this.finesseMiss = null;
     this.dirty = true;
     this.undos++;
     this.events.push({ t: "undo" });
@@ -274,6 +358,7 @@ export class LiveSession {
     this.restore(r.snap);
     this.engine.placements.push(...r.removed);
     this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
+    this.finesseChecked = this.engine.placements.length;
     this.events.push({ t: "undo" });
     return true;
   }

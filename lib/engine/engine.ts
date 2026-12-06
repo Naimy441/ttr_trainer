@@ -537,6 +537,34 @@ export class Engine {
     this.softTick();
   }
 
+  /**
+   * Puts the active piece back at its spawn spot (used after undo / resets). Snapshots are taken
+   * right after a spawn, so they can hold a piece that DAS already carried to the wall. Keys still
+   * held from before must be pressed again rather than shifting the restored piece.
+   */
+  resetActive() {
+    const s = this.s;
+    const p = s.piece;
+    if (!p) return;
+    const sp = spawnPos(p.type);
+    const y = this.fits(p.type, sp.x, sp.y, 0) ? sp.y : sp.y - 1;
+    s.piece = { type: p.type, x: sp.x, y, rot: 0 };
+    s.gravAcc = 0;
+    s.lockTimer = 0;
+    s.resets = 0;
+    s.lowestY = y;
+    s.lastRotate = false;
+    s.lastKick = 0;
+    s.left = { held: false, das: 0 };
+    s.right = { held: false, das: 0 };
+    s.lastDir = 0;
+    s.arrAcc = 0;
+    s.soft = false;
+    s.pieceInputs = 0;
+    s.pieceKeys = [];
+    s.pieceSoft = false;
+  }
+
   private startPieceTracking() {
     const s = this.s;
     s.pieceStart = s.time;

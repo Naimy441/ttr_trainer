@@ -6,7 +6,7 @@ import { ACTION_LABEL, Action } from "@/lib/engine/finesse";
 import { PieceType } from "@/lib/engine/pieces";
 import { ReplayPlayer, structuredCloneOpts } from "@/lib/engine/replay";
 import { randomSeed } from "@/lib/engine/rng";
-import { LiveSession, LoadedReplay } from "@/lib/game/session";
+import { FinesseMiss, LiveSession, LoadedReplay } from "@/lib/game/session";
 import { BH, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost, ReviewOverlay } from "@/lib/render/renderer";
 import { sfx } from "@/lib/audio/sfx";
 import { Settings, prettyCode, submitPB, loadPBs } from "@/lib/settings";
@@ -65,6 +65,7 @@ interface ResultData {
   proTimeMs: number | null;
   proName: string | null;
   coach: null | { accuracy: number; firstTry: number; judged: number; misses: [number, number][]; bestStreak: number };
+  finesseResets: number | null;
   savedId: string | null;
 }
 
@@ -182,6 +183,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   const keysRef = useRef<Record<string, HTMLDivElement | null>>({});
   const [result, setResult] = useState<ResultData | null>(null);
   const [coachUi, setCoachUi] = useState<CoachUi | null>(null);
+  const [finesseUi, setFinesseUi] = useState<{ miss: FinesseMiss | null; resets: number; clean: number } | null>(null);
   const [watchUi, setWatchUi] = useState<WatchUi | null>(null);
   const [runId, setRunId] = useState(0);
   const [paused, setPaused] = useState(false);
@@ -337,7 +339,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
       const pbs = loadPBs();
       const prevPb = pbs[s.opts.mode]?.value ?? null;
       const completed = (s.opts.mode === "40l" && reason === "clear") || (s.opts.mode === "blitz" && reason === "timeup");
-      if (completed && !s.coach && s.undos === 0) {
+      if (completed && !s.coach && s.undos === 0 && s.finesseResets === 0) {
         pb = submitPB(s.opts.mode, s.opts.mode === "40l" ? timeMs : st.score, s.opts.mode === "40l");
         if (pb && prevPb !== null) sfx.personalBest();
       }
@@ -372,6 +374,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
               bestStreak: c.bestStreak,
             }
           : null,
+        finesseResets: s.finesse || s.finesseResets ? s.finesseResets : null,
         savedId: null,
       };
       void proPl;
@@ -436,8 +439,10 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
         startPiece: config.kind === "coach" ? config.startPiece : 0,
         countdown: st.countdown,
       });
+      sessRef.current.finesse = st.finesseMode;
       watchRef.current = null;
       syncCoach();
+      setFinesseUi(st.finesseMode ? { miss: null, resets: 0, clean: 0 } : null);
       // once per game (dev StrictMode runs effects twice)
       const startKey = { config, runId };
       const prev = lastStartRef.current;
@@ -450,6 +455,15 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config, runId]);
+
+  // finesse mode can be switched mid-game (F)
+  useEffect(() => {
+    const s = sessRef.current;
+    if (!s) return;
+    s.finesse = settings.finesseMode;
+    if (!s.finesse) s.finesseMiss = null;
+    setFinesseUi(s.finesse ? { miss: null, resets: s.finesseResets, clean: s.engine.s.stats.perfectPieces } : null);
+  }, [settings.finesseMode]);
 
   // closing / reloading the tab still saves the game in progress
   useEffect(() => {
@@ -476,6 +490,8 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     let lastPieceSeen = -1;
     let watchSyncT = 0;
     let lastPlanKey = "";
+    let lastMiss: FinesseMiss | null = null;
+    let lastClean = -1;
     const setText = (k: string, v: string) => {
       if (hudCache.current[k] === v) return;
       hudCache.current[k] = v;
@@ -566,8 +582,13 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
       // session events
       if (s) {
         let coachChanged = false;
+        let finesseChanged = false;
         for (const ev of s.events) {
-          if (ev.t === "wrong") {
+          if (ev.t === "finesse") {
+            r.wrong(ev.miss.cells);
+            sfx.coachWrong();
+            finesseChanged = true;
+          } else if (ev.t === "wrong") {
             r.wrong(ev.cells);
             sfx.coachWrong();
             const c = s.coach!;
@@ -587,6 +608,11 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           }
         }
         s.events.length = 0;
+        if (s.finesse && (finesseChanged || s.finesseMiss !== lastMiss || s.engine.s.stats.perfectPieces !== lastClean)) {
+          lastMiss = s.finesseMiss;
+          lastClean = s.engine.s.stats.perfectPieces;
+          setFinesseUi({ miss: s.finesseMiss, resets: s.finesseResets, clean: lastClean });
+        }
         if (s.coach && (coachChanged || s.globalPiece !== lastPieceSeen)) {
           lastPieceSeen = s.globalPiece;
           syncCoach();
@@ -605,6 +631,11 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           const needsHold = es.piece && es.piece.type !== exp.type;
           hint = { type: exp.type, x: exp.x, y: exp.y, rot: exp.rot, label: hintStrong ? (needsHold ? "HOLD FIRST" : "PRO") : undefined };
         }
+      }
+      if (s?.finesseMiss && !hintStrong) {
+        const m = s.finesseMiss;
+        hint = { type: m.type, x: m.x, y: m.y, rot: m.rot, label: "REDO" };
+        hintStrong = true;
       }
       let reviewOverlay: ReviewOverlay | null = null;
       if (w) {
@@ -843,6 +874,8 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           syncCoach();
         } else if (s.coach && e.code === "KeyG" && !e.repeat) {
           setSettings({ ...settingsRef.current, coachGhost: !settingsRef.current.coachGhost });
+        } else if (e.code === "KeyF" && !e.repeat) {
+          setSettings({ ...settingsRef.current, finesseMode: !settingsRef.current.finesseMode });
         }
         return;
       }
@@ -940,6 +973,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
             <span className="label !text-[10px] !text-ink">
               {mode === "40l" ? "40L" : mode}
               {config.kind === "coach" ? " · Coach" : config.kind === "watch" ? " · Replay" : src ? " · Seed" : ""}
+              {finesseUi && !isWatch ? " · Finesse" : ""}
             </span>
             {src && <span className="ml-2 text-dim">{src.rep.meta.username}</span>}
           </span>
@@ -1032,6 +1066,16 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           />
         )}
 
+        {!isWatch && (
+          <FinessePanel
+            ui={finesseUi}
+            x={sideX}
+            w={sideW}
+            bottom={LH - (BY + BH)}
+            onToggle={() => setSettings({ ...settings, finesseMode: !settings.finesseMode })}
+          />
+        )}
+
         {isWatch && watchUi && (
           <>
             <WatchPanel
@@ -1118,6 +1162,93 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           />
         )}
       </div>
+    </div>
+  );
+}
+
+// ---------------- finesse panel ----------------
+function FinessePanel({
+  ui,
+  x,
+  w,
+  bottom,
+  onToggle,
+}: {
+  ui: { miss: FinesseMiss | null; resets: number; clean: number } | null;
+  x: number;
+  w: number;
+  bottom: number;
+  onToggle: () => void;
+}) {
+  const m = ui?.miss ?? null;
+  const keys = (path: Action[]) => (
+    <>
+      {path.map((a, i) => (
+        <span key={i} className="kbd">
+          {ACTION_LABEL[a]}
+        </span>
+      ))}
+      <span className="kbd">⤓</span>
+    </>
+  );
+  return (
+    <div className="panel absolute flex flex-col" style={{ left: x, bottom, width: w }}>
+      {ui && (
+        <div className={`px-3.5 py-3 ${m ? "bg-rose-500/[0.08]" : ""}`}>
+          <div className="flex items-baseline justify-between">
+            <span className="label">Finesse</span>
+            <span className="num text-xs text-dim">
+              {ui.resets} reset{ui.resets === 1 ? "" : "s"}
+            </span>
+          </div>
+          {m ? (
+            <div className="anim-fade mt-2.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-rose-300">
+                  {m.inputs > m.optimal ? `${m.inputs} keys, needs ${m.optimal}` : "No soft drop needed"}
+                </span>
+                <MiniPiece type={m.type} size={9} />
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="w-9 text-dim">you</span>
+                {m.pressed.filter((k) => k !== "hardDrop").length === 0 ? (
+                  <span className="text-dim">—</span>
+                ) : (
+                  m.pressed
+                    .filter((k) => k !== "hardDrop")
+                    .map((k, i) => (
+                      <span key={i} className={`kbd ${k === "softDrop" ? "!text-rose-300" : ""}`}>
+                        {keyLabel(k)}
+                      </span>
+                    ))
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="w-9 text-accent">do</span>
+                {keys(m.path)}
+              </div>
+              {m.path180 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="w-9 text-dim">or</span>
+                  {keys(m.path180)}
+                </div>
+              )}
+              {m.path.some((a) => a === "DL" || a === "DR") && <div className="text-[11px] text-dim">⇤ ⇥ = hold to the wall (DAS)</div>}
+            </div>
+          ) : (
+            <div className="mt-2 text-xs text-dim">Use the fewest keys. Extra presses reset the piece.</div>
+          )}
+        </div>
+      )}
+      <button className={`flex items-center justify-between px-3.5 py-2.5 text-xs text-dim hover:text-ink ${ui ? "border-t border-line" : ""}`} onClick={(e) => {
+        onToggle();
+        (e.currentTarget as HTMLButtonElement).blur();
+      }}>
+        <span>
+          Finesse mode <span className="kbd ml-1">F</span>
+        </span>
+        <span className={`h-2.5 w-2.5 rounded-[2px] border ${ui ? "border-ink bg-ink" : "border-white/30"}`} />
+      </button>
     </div>
   );
 }
@@ -1420,6 +1551,7 @@ function Results({
     ["Holds", String(r.holds)],
     [r.mode === "blitz" ? "Lines" : "Score", r.mode === "blitz" ? String(r.lines) : r.score.toLocaleString()],
   ];
+  if (r.finesseResets !== null) stats.push(["Finesse resets", String(r.finesseResets)]);
   return (
     <div className="absolute" style={{ left: BX + 8, width: BW - 16, top: BY + BH / 2, transform: "translateY(-50%)" }}>
       <div className="panel anim-in w-full !bg-[rgba(13,14,19,0.97)] p-5">

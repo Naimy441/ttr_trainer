@@ -45,6 +45,7 @@ export interface Settings {
   coachAutoHint: number; // misses before auto hint, 0 = never
   coachGhost: boolean; // always show pro ghost
   coachKeys: boolean; // show optimal key sequence with hints
+  finesseMode: boolean; // reject placements that used extra key presses
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -75,6 +76,7 @@ export const DEFAULT_SETTINGS: Settings = {
   coachAutoHint: 3,
   coachGhost: false,
   coachKeys: true,
+  finesseMode: false,
 };
 
 const KEY = "ttrtrain.settings.v1";
