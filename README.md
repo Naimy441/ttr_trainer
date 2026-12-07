@@ -23,3 +23,24 @@ npm run dev   # → http://localhost:3000
 - Every game you play is saved as a `.ttr` file in `replays/games/` when it ends, when you retry, when you leave to the menu, or when you close the tab. This includes coach runs and runs of a loaded seed.
 - Games that used undo or coach rewinds are saved as a clean, synthesized input stream that replays to the same final placements.
 - The engine is deterministic and frame-exact: a TETR.IO 40L replay simulates to the same pieces, lines, holds, inputs and score as the original.
+
+## Playing on a phone
+On a touch screen the game switches to a mobile layout: the board takes the full width, with hold, time/stats and the next queue in a bar on top. Add `?mobile=1` (or `?mobile=0`) to the URL to force it either way.
+
+| Gesture | Action |
+| --- | --- |
+| Drag left / right | Move (the piece follows your finger) |
+| Tap right half | Rotate clockwise |
+| Tap left half | Rotate counter-clockwise |
+| Swipe up | Hold |
+| Flick down | Hard drop |
+| Drag down slowly | Soft drop, until you lift your finger |
+
+Drag sensitivity and the hard-drop flick speed are in **Settings → Touch**. Use *Add to Home Screen* to install it as an app (full screen, no browser bars).
+
+## Deploying (Vercel)
+Import the repo in Vercel with the default Next.js settings; nothing else is required. On Vercel (`VERCEL` is set at build time) the local-only features are turned off:
+- **Claude review** is hidden, since it needs your local `claude` login.
+- **Replays** are stored in each visitor's browser (IndexedDB), not in `replays/`, because the server filesystem is read-only.
+
+Set `TTR_LOCAL_FEATURES=1` or `0` to override this. `npm run dev` locally keeps everything on. The `ttrtrain-web` entry in `.claude/launch.json` runs the dev server with them off, the way the site behaves on Vercel.

@@ -46,6 +46,9 @@ export interface Settings {
   coachGhost: boolean; // always show pro ghost
   coachKeys: boolean; // show optimal key sequence with hints
   finesseMode: boolean; // reject placements that used extra key presses
+  touchSens: number; // touch: horizontal drag sensitivity (1 = one cell of finger travel per cell)
+  touchFlick: number; // touch: downward speed (px/ms) that counts as a hard-drop flick
+  touchWallFlick: number; // touch: sideways speed (px/ms) that shifts to the wall
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -77,6 +80,9 @@ export const DEFAULT_SETTINGS: Settings = {
   coachGhost: false,
   coachKeys: true,
   finesseMode: false,
+  touchSens: 1.15,
+  touchFlick: 1.1,
+  touchWallFlick: 1.6,
 };
 
 const KEY = "ttrtrain.settings.v1";

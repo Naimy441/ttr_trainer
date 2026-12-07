@@ -1,5 +1,6 @@
 import { promises as fs } from "fs";
 import path from "path";
+import { LOCAL_FEATURES } from "@/lib/features";
 import { analyze, parseTTR } from "@/lib/engine/replay";
 import { ReviewError, reviewGame } from "@/lib/review/ai";
 
@@ -10,6 +11,8 @@ import { ReviewError, reviewGame } from "@/lib/review/ai";
 export const maxDuration = 300;
 
 const ROOT = path.join(process.cwd(), "replays");
+// Off on the hosted site: the browser keeps replays in IndexedDB instead.
+const off = () => Response.json({ error: "disabled" }, { status: 404 });
 type Kind = "game" | "library";
 const kindOf = (v: unknown): Kind | null => (v === "game" || v === "library" ? v : null);
 
@@ -23,6 +26,7 @@ const replayPath = (kind: Kind, id: string) => path.join(ROOT, kind === "game" ?
 const reviewPath = (kind: Kind, id: string) => path.join(ROOT, "reviews", `${kind}__${id.replace(/\.ttr$/, "")}.json`);
 
 export async function GET(request: Request) {
+  if (!LOCAL_FEATURES) return off();
   const url = new URL(request.url);
   const kind = kindOf(url.searchParams.get("kind"));
   const id = safeId(url.searchParams.get("id"));
@@ -43,6 +47,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (!LOCAL_FEATURES) return off();
   const body = await request.json().catch(() => null);
   const kind = kindOf(body?.kind);
   const id = safeId(body?.id);

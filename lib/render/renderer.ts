@@ -20,6 +20,9 @@ export const BY = 104;
 export const PANEL_W = 172;
 export const HOLD = { x: BX - 22 - PANEL_W, y: BY, w: PANEL_W, h: 132 };
 export const NEXT = { x: BX + BW + 22, y: BY, w: PANEL_W, h: 486 };
+/** Mobile: the canvas only covers the board plus the two spawn rows above it; hold/next live in the DOM. */
+export const BOARD_CROP = { x: BX - 4, y: BY - CS * 2 - 4, w: BW + 8, h: BH + CS * 2 + 10 };
+export type Crop = typeof BOARD_CROP;
 
 export interface HintGhost {
   type: PieceType;
@@ -232,11 +235,15 @@ export class Renderer {
     this.ctx = canvas.getContext("2d", { alpha: true })!;
   }
 
-  resize(scale: number, dpr: number) {
+  /** Board-only crop (mobile) or null for the full desktop layout. */
+  crop: Crop | null = null;
+
+  resize(scale: number, dpr: number, crop: Crop | null = null) {
     this.scale = scale;
     this.dpr = dpr;
-    const w = Math.round(LW * scale * dpr);
-    const h = Math.round(LH * scale * dpr);
+    this.crop = crop;
+    const w = Math.round((crop ? crop.w : LW) * scale * dpr);
+    const h = Math.round((crop ? crop.h : LH) * scale * dpr);
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -465,14 +472,17 @@ export class Renderer {
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.setTransform(k, 0, 0, k, 0, 0);
+    const cr = this.crop;
+    ctx.setTransform(k, 0, 0, k, cr ? -cr.x * k : 0, cr ? -cr.y * k : 0);
     ctx.imageSmoothingEnabled = true;
 
     ctx.save();
     ctx.translate(b.x, b.y);
     this.drawBoard(v, now);
-    this.drawHold(v);
-    this.drawNext(v);
+    if (!cr) {
+      this.drawHold(v);
+      this.drawNext(v);
+    }
     ctx.restore();
 
     this.particles.draw(ctx);
@@ -1055,9 +1065,11 @@ export class Renderer {
     const ctx = this.ctx;
     this.texts = this.texts.filter((t) => now - t.t0 < 1.8);
     const right = this.opts.textSide === "right";
-    let yy = right ? NEXT.y + 40 + 5 * 88 + 44 : HOLD.y + HOLD.h + 62;
+    // mobile: no side columns, so action text floats centered over the top of the board
+    const center = !!this.crop;
+    let yy = center ? BY + CS * 3.2 : right ? NEXT.y + 40 + 5 * 88 + 44 : HOLD.y + HOLD.h + 62;
     ctx.save();
-    ctx.textAlign = right ? "left" : "right";
+    ctx.textAlign = center ? "center" : right ? "left" : "right";
     ctx.textBaseline = "middle";
     for (let i = this.texts.length - 1; i >= 0; i--) {
       const t = this.texts[i];
@@ -1065,7 +1077,7 @@ export class Renderer {
       const a = age < 1.3 ? 1 : 1 - (age - 1.3) / 0.5;
       const pop = age < 0.12 ? 1.25 - (age / 0.12) * 0.25 : 1;
       const slide = Math.max(0, 1 - age / 0.12) * 16;
-      const x = right ? NEXT.x + 2 + slide : BX - 26 - slide;
+      const x = center ? BX + BW / 2 : right ? NEXT.x + 2 + slide : BX - 26 - slide;
       ctx.globalAlpha = Math.max(0, a);
       ctx.save();
       ctx.translate(x, yy);

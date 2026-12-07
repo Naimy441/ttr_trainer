@@ -1,11 +1,14 @@
 import { promises as fs } from "fs";
 import path from "path";
+import { LOCAL_FEATURES } from "@/lib/features";
 
 // Replays are stored as plain .ttr files:
 //   replays/games/    every game you play (auto-saved)
 //   replays/library/  replays you import (pro games etc.)
 
 const ROOT = path.join(process.cwd(), "replays");
+// Off on the hosted site: the browser keeps replays in IndexedDB instead.
+const off = () => Response.json({ error: "disabled" }, { status: 404 });
 type Kind = "game" | "library";
 
 function dirFor(kind: Kind) {
@@ -48,6 +51,7 @@ function summarize(text: string) {
 }
 
 export async function GET(request: Request) {
+  if (!LOCAL_FEATURES) return off();
   const url = new URL(request.url);
   const kind = kindOf(url.searchParams.get("kind"));
   if (!kind) return Response.json({ error: "bad kind" }, { status: 400 });
@@ -80,6 +84,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (!LOCAL_FEATURES) return off();
   const body = await request.json().catch(() => null);
   const kind = kindOf(body?.kind);
   if (!kind || typeof body?.content !== "string") return Response.json({ error: "bad request" }, { status: 400 });
@@ -111,6 +116,7 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if (!LOCAL_FEATURES) return off();
   const url = new URL(request.url);
   const kind = kindOf(url.searchParams.get("kind"));
   const id = safeId(url.searchParams.get("id"));

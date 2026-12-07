@@ -27,6 +27,24 @@ body {
   font-family: var(--font-geist-sans), system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+/* Touch screens: keyboard shortcut hints inside buttons mean nothing there. */
+@media (pointer: coarse) {
+  button .kbd {
+    display: none;
+  }
+}
+
+.touch-game {
+  touch-action: none;
+}
+.touch-game button {
+  touch-action: manipulation;
 }
 
 .font-display {

@@ -10,6 +10,7 @@ import { ModeId } from "@/lib/engine/engine";
 import { analyze, parseTTR } from "@/lib/engine/replay";
 import { LoadedReplay } from "@/lib/game/session";
 import { hasSavedReview } from "@/lib/review/client";
+import { LOCAL_FEATURES } from "@/lib/features";
 import { BG_THEMES, BgTheme, DEFAULT_SETTINGS, PB, Settings, loadPBs, loadSettings, saveSettings } from "@/lib/settings";
 import { StoreKind, StoredItem, deleteReplay, downloadText, fmtTime, listReplays, readReplay, saveReplay } from "@/lib/storage";
 
@@ -270,7 +271,7 @@ export default function App() {
         if (e.code === "Escape") setScreen({ s: "home" });
         else if (e.code === "KeyC" || e.code === "Enter") play({ kind: "coach", source: screen.rep, startPiece: 0 });
         else if (e.code === "KeyW") play({ kind: "watch", source: screen.rep });
-        else if (e.code === "KeyR") play({ kind: "watch", source: screen.rep, review: true });
+        else if (e.code === "KeyR" && LOCAL_FEATURES) play({ kind: "watch", source: screen.rep, review: true });
         else if (e.code === "KeyP") play({ kind: "play", mode: screen.rep.rep.mode, source: screen.rep });
       }
     };
@@ -297,11 +298,12 @@ export default function App() {
           onReviewSaved={onReviewSaved}
           onGameStart={nextBackground}
           onCycleBackground={cycleBackground}
+          onOpenSettings={() => setShowSettings(true)}
           bgLabel={BG_THEMES.find((t) => t.id === bg)?.label ?? "Off"}
         />
       ) : (
         <div className="absolute inset-0 overflow-y-auto bg-black/45 scroll-thin">
-          <div className="mx-auto flex min-h-full max-w-[1100px] flex-col px-8 py-8">
+          <div className="mx-auto flex min-h-full max-w-[1100px] flex-col px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-[max(1.25rem,env(safe-area-inset-top))] sm:px-8 sm:py-8">
             <header className="flex items-center justify-between">
               <button className="flex items-center gap-3 font-display text-2xl font-bold tracking-[0.12em]" onClick={() => setScreen({ s: "home" })}>
                 <Logo size={34} />
@@ -558,9 +560,11 @@ function ReplayRow({
         <button className="btn btn-sm" onClick={() => onQuick(kind, it, "watch")}>
           Watch
         </button>
-        <button className="btn btn-sm" title="Review with Claude" onClick={() => onQuick(kind, it, "review")}>
-          Review
-        </button>
+        {LOCAL_FEATURES && (
+          <button className="btn btn-sm" title="Review with Claude" onClick={() => onQuick(kind, it, "review")}>
+            Review
+          </button>
+        )}
         <button className="btn btn-sm btn-ghost" title="Download" onClick={() => onDownload(kind, it)}>
           <DownloadIcon />
         </button>
@@ -606,6 +610,7 @@ function Detail({
   const [start, setStart] = useState(0);
   const [hasReview, setHasReview] = useState(false);
   useEffect(() => {
+    if (!LOCAL_FEATURES) return;
     let alive = true;
     void hasSavedReview(lr.ref.kind, lr.ref.id).then((v) => alive && setHasReview(v));
     return () => {
@@ -706,9 +711,11 @@ function Detail({
         <button className="btn" onClick={onPlay}>
           Play same seed <span className="kbd">P</span>
         </button>
-        <button className="btn" onClick={onReview}>
-          {hasReview ? "Review" : "Review with Claude"} <span className="kbd">R</span>
-        </button>
+        {LOCAL_FEATURES && (
+          <button className="btn" onClick={onReview}>
+            {hasReview ? "Review" : "Review with Claude"} <span className="kbd">R</span>
+          </button>
+        )}
         <div className="flex-1" />
         <span className="num text-[11px] text-dim">
           seed {rep.opts.seed} · DAS {rep.opts.handling.das}, ARR {rep.opts.handling.arr}, SDF{" "}

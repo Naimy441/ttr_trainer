@@ -7,7 +7,9 @@ import { PieceType } from "@/lib/engine/pieces";
 import { ReplayPlayer, structuredCloneOpts } from "@/lib/engine/replay";
 import { randomSeed } from "@/lib/engine/rng";
 import { FinesseMiss, LiveSession, LoadedReplay } from "@/lib/game/session";
-import { BH, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost, ReviewOverlay } from "@/lib/render/renderer";
+import { BH, BOARD_CROP, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost, ReviewOverlay } from "@/lib/render/renderer";
+import { attachTouch } from "@/lib/touch";
+import { useMobile } from "@/lib/useMobile";
 import { sfx } from "@/lib/audio/sfx";
 import { Settings, prettyCode, submitPB, loadPBs } from "@/lib/settings";
 import { fmtTime } from "@/lib/storage";
@@ -15,6 +17,7 @@ import { bgPulse } from "./Background";
 import { Logo, MiniPiece } from "./ui";
 import ReviewPanel, { ReviewState } from "./ReviewPanel";
 import { loadReview, runReview } from "@/lib/review/client";
+import { LOCAL_FEATURES } from "@/lib/features";
 import { Candidate, GameReview, RATING_META } from "@/lib/review/types";
 import { PlanStep, planAfter } from "@/lib/review/analyze";
 
@@ -34,6 +37,7 @@ interface Props {
   onReviewSaved: (id: string) => void;
   onGameStart: () => void;
   onCycleBackground: () => void;
+  onOpenSettings: () => void;
   bgLabel: string;
 }
 
@@ -167,7 +171,20 @@ function keyLabel(k: string): string {
   return m[k] ?? k;
 }
 
-export default function GameScreen({ config, settings, setSettings, onExit, onNavigate, onSaveGame, onWatchSaved, onReviewSaved, onGameStart, onCycleBackground, bgLabel }: Props) {
+export default function GameScreen({
+  config,
+  settings,
+  setSettings,
+  onExit,
+  onNavigate,
+  onSaveGame,
+  onWatchSaved,
+  onReviewSaved,
+  onGameStart,
+  onCycleBackground,
+  onOpenSettings,
+  bgLabel,
+}: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const settingsRef = useRef(settings);
@@ -191,9 +208,15 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   const watchHintRef = useRef(false);
   const hudShakeRef = useRef<HTMLDivElement>(null);
   const lastStartRef = useRef<{ config: GameConfig; runId: number } | null>(null);
+  // ---------- mobile (touch) layout ----------
+  const mobile = useMobile();
+  const mobileRef = useRef(mobile);
+  const slotRef = useRef<HTMLDivElement>(null);
+  const touchRef = useRef<HTMLDivElement>(null);
+  const [queue, setQueue] = useState<{ hold: PieceType | null; locked: boolean; next: PieceType[] }>({ hold: null, locked: false, next: [] });
   // ---------- post-game review ----------
   const [review, setReview] = useState<ReviewState>({ status: "checking" });
-  const [reviewOpen, setReviewOpen] = useState(config.kind === "watch" && !!config.review);
+  const [reviewOpen, setReviewOpen] = useState(LOCAL_FEATURES && config.kind === "watch" && !!config.review);
   const [showBetter, setShowBetter] = useState(true);
   const [showPlan, setShowPlan] = useState(true);
   const [planUi, setPlanUi] = useState<{ k: number; first: PieceType; steps: PlanStep[] } | null>(null);
@@ -232,7 +255,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   }, [config]);
 
   useEffect(() => {
-    if (config.kind !== "watch") return;
+    if (config.kind !== "watch" || !LOCAL_FEATURES) return;
     let alive = true;
     const ref = config.source.ref;
     void loadReview(ref.kind, ref.id).then((r) => {
@@ -387,25 +410,86 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
 
   // ---------- layout ----------
   useEffect(() => {
-    const fit = () => {
-      const s = Math.min(window.innerWidth / (reviewWide ? REVIEW_STAGE_W : LW), window.innerHeight / LH);
-      setScale(s);
-      rendRef.current?.resize(s, Math.min(2.5, window.devicePixelRatio || 1));
-    };
-    if (!rendRef.current && canvasRef.current) {
-      const r = new Renderer(canvasRef.current);
+    mobileRef.current = mobile;
+    hudCache.current = {}; // the HUD spans are new elements after a layout switch
+    // the desktop and mobile layouts each have their own <canvas>; bind the renderer to the live one
+    const c = canvasRef.current;
+    if (c && rendRef.current?.canvas !== c) {
+      const old = rendRef.current;
+      const r = new Renderer(c);
       const cs = getComputedStyle(document.documentElement);
       const disp = cs.getPropertyValue("--font-display-face").trim();
       const sans = cs.getPropertyValue("--font-geist-sans").trim();
       r.displayFont = disp || sans || "sans-serif";
       r.font = sans || "sans-serif";
       r.onPulse = (k) => bgPulse(k * 0.6);
+      if (old) r.opts = old.opts;
       rendRef.current = r;
     }
+    const fit = () => {
+      const dpr = window.devicePixelRatio || 1;
+      if (mobile) {
+        const slot = slotRef.current;
+        if (!slot) return;
+        const s = Math.min(slot.clientWidth / BOARD_CROP.w, slot.clientHeight / BOARD_CROP.h);
+        if (!(s > 0)) return;
+        setScale(s);
+        rendRef.current?.resize(s, Math.min(2, dpr), BOARD_CROP);
+      } else {
+        const s = Math.min(window.innerWidth / (reviewWide ? REVIEW_STAGE_W : LW), window.innerHeight / LH);
+        setScale(s);
+        rendRef.current?.resize(s, Math.min(2.5, dpr));
+      }
+    };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [reviewWide]);
+    const ro = mobile && slotRef.current ? new ResizeObserver(fit) : null;
+    if (ro && slotRef.current) ro.observe(slotRef.current);
+    return () => {
+      window.removeEventListener("resize", fit);
+      ro?.disconnect();
+    };
+  }, [reviewWide, mobile]);
+
+  // touch gestures (mobile, live play only)
+  useEffect(() => {
+    const el = touchRef.current;
+    if (!mobile || isWatch || !el) return;
+    const s0 = () => sessRef.current;
+    return attachTouch(
+      el,
+      {
+        tap: (k) => {
+          const s = s0();
+          if (!s) return;
+          const t = performance.now();
+          s.keyDown(k, t);
+          s.keyUp(k, t);
+        },
+        down: (k) => s0()?.keyDown(k, performance.now()),
+        up: (k) => s0()?.keyUp(k, performance.now()),
+        toWall: (dir) => {
+          const s = s0();
+          if (!s) return;
+          const key = dir > 0 ? "moveRight" : "moveLeft";
+          // tap until the piece stops moving (instant, no DAS wait)
+          for (let i = 0; i < 10; i++) {
+            const t = performance.now();
+            const before = s.engine.s.piece?.x;
+            s.keyDown(key, t);
+            s.keyUp(key, t);
+            if (s.engine.s.piece?.x === before) break;
+          }
+        },
+      },
+      {
+        cellPx: () => (rendRef.current?.scale ?? 1) * BW / 10,
+        sens: () => settingsRef.current.touchSens,
+        flick: () => settingsRef.current.touchFlick,
+        wallFlick: () => (settingsRef.current.touchWallFlick >= 4 ? Infinity : settingsRef.current.touchWallFlick),
+      }
+    );
+  }, [mobile, isWatch]);
 
   useEffect(() => {
     const r = rendRef.current;
@@ -492,6 +576,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
     let lastPlanKey = "";
     let lastMiss: FinesseMiss | null = null;
     let lastClean = -1;
+    let lastQueue = "";
     const setText = (k: string, v: string) => {
       if (hudCache.current[k] === v) return;
       hudCache.current[k] = v;
@@ -706,6 +791,13 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
         review: reviewOverlay,
       };
       r.draw(view, now / 1000, dt);
+      if (mobileRef.current) {
+        const qk = `${es.hold}|${es.holdLocked}|${view.next.join("")}`;
+        if (qk !== lastQueue) {
+          lastQueue = qk;
+          setQueue({ hold: es.hold, locked: es.holdLocked, next: view.next.slice(0, 5) });
+        }
+      }
       const hs = hudShakeRef.current;
       if (hs) hs.style.transform = `translate3d(${r.bump.x.toFixed(2)}px, ${r.bump.y.toFixed(2)}px, 0)`;
 
@@ -818,7 +910,7 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
         } else if (e.code === "KeyH") {
           watchHintRef.current = !watchHintRef.current;
           syncWatch();
-        } else if (e.code === "KeyR") {
+        } else if (e.code === "KeyR" && LOCAL_FEATURES) {
           setReviewOpen((o) => !o);
         } else if (e.code === "KeyB") {
           setShowBetter((b) => !b);
@@ -951,6 +1043,256 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
   const sideX = NEXT.x + NEXT.w + 16;
   const sideW = LW - sideX - 10;
 
+  const pauseGame = () => {
+    const s = sessRef.current;
+    if (!s || s.phase === "ended") return;
+    s.pause(performance.now());
+    setPaused(true);
+  };
+  const resumeGame = () => {
+    const s = sessRef.current;
+    if (!s) return;
+    s.resume(performance.now());
+    setPaused(s.paused);
+  };
+  const watchCtl = {
+    toggle: () => {
+      const w = watchRef.current!;
+      if (w.t >= w.end) w.seek(0);
+      w.playing = !w.playing;
+      syncWatch();
+    },
+    step: (d: number) => {
+      const w = watchRef.current!;
+      w.seekPiece(w.piece + d);
+      w.playing = false;
+      syncWatch();
+    },
+    seek: (t: number) => {
+      watchRef.current!.seek(t);
+      syncWatch();
+    },
+    speed: (v: number) => {
+      watchRef.current!.speed = v;
+      syncWatch();
+    },
+  };
+  const toggleHint = () => {
+    const s = sessRef.current;
+    if (!s?.coach) return;
+    if (s.coach.hintVisible) s.coach.hintVisible = false;
+    else {
+      s.revealHint();
+      sfx.hint();
+    }
+    syncCoach();
+  };
+  const results = result && (
+    <Results
+      r={result}
+      mobile={mobile}
+      onRetry={restart}
+      onMenu={onExit}
+      onWatch={result.savedId ? () => onWatchSaved(result.savedId!) : null}
+      onReview={result.savedId && LOCAL_FEATURES ? () => onReviewSaved(result.savedId!) : null}
+      onPractice={config.kind === "coach" ? (k: number) => onNavigate({ kind: "coach", source: config.source, startPiece: k }) : null}
+      retryKey={kb("retry")}
+    />
+  );
+
+  // ================= mobile =================
+  if (mobile) {
+    const modeLabel = `${mode === "40l" ? "40L" : mode}${config.kind === "coach" ? " · Coach" : isWatch ? " · Replay" : src ? " · Seed" : ""}`;
+    const fm = finesseUi?.miss ?? null;
+    return (
+      <div
+        className="touch-game fixed inset-0 flex flex-col overflow-hidden"
+        style={{ paddingTop: "max(env(safe-area-inset-top), 8px)", paddingBottom: "max(env(safe-area-inset-bottom), 8px)" }}
+      >
+        {/* top bar: pause · hold · time/stats · next */}
+        <div className="flex shrink-0 items-stretch gap-1.5 px-2 pb-2">
+          <button
+            className="panel flex w-10 shrink-0 flex-col items-center justify-center gap-1 text-ink/80 active:bg-white/10"
+            onClick={isWatch ? onExit : pauseGame}
+            aria-label={isWatch ? "Back" : "Pause"}
+          >
+            {isWatch ? (
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M15 18l-6-6 6-6" />
+              </svg>
+            ) : (
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                <rect x="5" y="4" width="5" height="16" rx="1.2" />
+                <rect x="14" y="4" width="5" height="16" rx="1.2" />
+              </svg>
+            )}
+          </button>
+          <MobilePieceBox label="Hold" type={queue.hold} gray={queue.locked} />
+          <div className="panel flex min-w-0 flex-1 flex-col justify-center px-2.5 py-1">
+            <div className="flex items-baseline justify-between gap-1">
+              <span className="label truncate !text-[9px] !tracking-[0.14em]">{modeLabel}</span>
+              {finesseUi && !isWatch && <span className="label !text-[9px] !text-accent">Finesse</span>}
+            </div>
+            <div className="num whitespace-nowrap text-[22px] leading-[1.05] text-white">
+              <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["time"] = el)}>0:00</span>
+              <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["timems"] = el)} className="text-[13px] text-white/55">
+                .000
+              </span>
+            </div>
+            <div className="num flex items-baseline gap-2 whitespace-nowrap text-[11px] text-dim">
+              {mode === "blitz" ? (
+                <span>
+                  <span className="text-ink" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["score"] = el)}>0</span> · L<span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["level"] = el)}>1</span>
+                </span>
+              ) : (
+                <span>
+                  <span className="text-ink" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["lines"] = el)}>0</span> ln
+                </span>
+              )}
+              <span>
+                <span className="text-ink" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pps"] = el)}>0.00</span> pps
+              </span>
+              {src && !isWatch && <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pace"] = el)}>—</span>}
+            </div>
+          </div>
+          <MobilePieceBox label="Next" type={queue.next[0] ?? null} />
+          <div className="panel grid w-[46px] shrink-0 grid-cols-1 place-items-center py-1">
+            {queue.next.slice(1, 5).map((t, i) => (
+              <span key={i} className="flex h-[11px] items-center" style={{ opacity: 1 - i * 0.12 }}>
+                <MiniPiece type={t} size={5} />
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* board: as wide as the screen allows */}
+        <div ref={slotRef} className="relative min-h-0 flex-1">
+          <div
+            className="absolute left-1/2 top-1/2"
+            style={{ width: BOARD_CROP.w * scale, height: BOARD_CROP.h * scale, transform: "translate(-50%, -50%)" }}
+          >
+            <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
+          </div>
+          {!isWatch && <div ref={touchRef} className="absolute inset-0" style={{ touchAction: "none" }} />}
+        </div>
+
+        {/* mode strip */}
+        {config.kind === "coach" && coachUi && (
+          <div className="mx-2 mt-2 flex shrink-0 items-center gap-2">
+            <div className="panel num flex flex-1 items-center justify-between gap-2 px-3 py-2 text-xs">
+              <span className="text-dim">
+                {Math.min(coachUi.piece + 1, coachUi.total)}/{coachUi.total}
+              </span>
+              <span className={coachUi.missesHere ? "text-rose-300" : coachUi.needsHold && coachUi.hintVisible ? "text-accent" : "text-dim"}>
+                {coachUi.done ? "free play" : coachUi.missesHere ? `missed ×${coachUi.missesHere}` : coachUi.needsHold && coachUi.hintVisible ? "hold first" : `streak ${coachUi.streak}`}
+              </span>
+              {coachUi.expType && <MiniPiece type={coachUi.expType} size={7} />}
+            </div>
+            {!coachUi.done && (
+              <>
+                <button className="btn btn-sm h-9" onClick={toggleHint}>
+                  {coachUi.hintVisible ? "Hide" : "Hint"}
+                </button>
+                <button
+                  className="btn btn-sm h-9"
+                  onClick={() => {
+                    sessRef.current?.autoPlace();
+                    syncCoach();
+                  }}
+                >
+                  Place
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {finesseUi && !isWatch && config.kind !== "coach" && (
+          <div className={`panel mx-2 mt-2 flex shrink-0 items-center justify-between gap-2 px-3 py-2 text-xs ${fm ? "bg-rose-500/[0.1]" : ""}`}>
+            <span className={fm ? "text-rose-300" : "text-dim"}>
+              {fm ? (fm.inputs > fm.optimal ? `${fm.inputs} moves, needs ${fm.optimal}. Try again.` : "No soft drop needed. Try again.") : "Finesse: fewest moves per piece"}
+            </span>
+            <span className="num text-dim">
+              {finesseUi.resets} reset{finesseUi.resets === 1 ? "" : "s"}
+            </span>
+          </div>
+        )}
+        {isWatch && watchUi && (
+          <div className="panel mx-2 mt-2 flex shrink-0 flex-col gap-2 px-3 py-2.5">
+            <input
+              ref={scrubRef}
+              type="range"
+              className="slider"
+              min={0}
+              max={watchUi.end}
+              step={0.1}
+              defaultValue={0}
+              onInput={(e) => watchCtl.seek(Number((e.target as HTMLInputElement).value))}
+            />
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1">
+                <button className="btn btn-sm btn-ghost h-9 w-9" onClick={() => watchCtl.step(-1)} aria-label="Previous piece">
+                  ◀
+                </button>
+                <button className="btn btn-sm h-9 w-12" onClick={watchCtl.toggle} aria-label="Play or pause">
+                  {watchUi.playing ? "❚❚" : "▶"}
+                </button>
+                <button className="btn btn-sm btn-ghost h-9 w-9" onClick={() => watchCtl.step(1)} aria-label="Next piece">
+                  ▶
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost num h-9"
+                  onClick={() => {
+                    const sp = [0.5, 1, 2, 4];
+                    watchCtl.speed(sp[(sp.indexOf(watchUi.speed) + 1) % sp.length] ?? 1);
+                  }}
+                >
+                  {watchUi.speed}×
+                </button>
+              </div>
+              <button
+                className="btn btn-sm h-9"
+                onClick={() => {
+                  const w = watchRef.current!;
+                  onNavigate({ kind: "coach", source: w.src, startPiece: w.piece });
+                }}
+              >
+                Coach here
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* pause sheet */}
+        {paused && !result && !isWatch && (
+          <div className="anim-fade absolute inset-0 z-10 flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]">
+            <div className="panel anim-in flex w-full max-w-[300px] flex-col gap-2 !bg-[rgba(13,14,19,0.97)] p-4">
+              <div className="label mb-1 text-center">Paused</div>
+              <button className="btn btn-primary h-12 justify-center text-base" onClick={resumeGame}>
+                Resume
+              </button>
+              <button className="btn h-11 justify-center" onClick={restart}>
+                Restart
+              </button>
+              <button className="btn h-11 justify-between" onClick={() => setSettings({ ...settings, finesseMode: !settings.finesseMode })}>
+                Finesse mode
+                <span className={`h-3 w-3 rounded-[2px] border ${finesseUi ? "border-ink bg-ink" : "border-white/30"}`} />
+              </button>
+              <button className="btn h-11 justify-center" onClick={onOpenSettings}>
+                Settings
+              </button>
+              <button className="btn btn-ghost h-11 justify-center" onClick={onExit}>
+                Quit to menu
+              </button>
+            </div>
+          </div>
+        )}
+
+        {results}
+      </div>
+    );
+  }
+
+  // ================= desktop =================
   return (
     <div className="fixed inset-0 overflow-hidden">
       <div
@@ -1150,17 +1492,19 @@ export default function GameScreen({ config, settings, setSettings, onExit, onNa
           />
         )}
 
-        {result && (
-          <Results
-            r={result}
-            onRetry={restart}
-            onMenu={onExit}
-            onWatch={result.savedId ? () => onWatchSaved(result.savedId!) : null}
-            onReview={result.savedId ? () => onReviewSaved(result.savedId!) : null}
-            onPractice={config.kind === "coach" ? (k: number) => onNavigate({ kind: "coach", source: config.source, startPiece: k }) : null}
-            retryKey={kb("retry")}
-          />
-        )}
+        {results}
+      </div>
+    </div>
+  );
+}
+
+// ---------------- mobile hold / next box ----------------
+function MobilePieceBox({ label, type, gray = false }: { label: string; type: PieceType | null; gray?: boolean }) {
+  return (
+    <div className="panel flex w-[54px] shrink-0 flex-col items-center px-1 pb-1 pt-1">
+      <span className="label !text-[8px] !tracking-[0.16em]">{label}</span>
+      <div className="flex flex-1 items-center justify-center" style={{ opacity: gray ? 0.45 : 1 }}>
+        {type && <MiniPiece type={type} size={type === "i" ? 10 : 11} gray={gray} />}
       </div>
     </div>
   );
@@ -1420,9 +1764,11 @@ function WatchPanel({
         </div>
       )}
       <div className="flex flex-col gap-1 border-t border-line p-2">
-        <button className="btn btn-sm justify-between" onClick={onReview}>
-          {reviewOpen ? "Hide review" : "Review"} <span className="kbd">R</span>
-        </button>
+        {LOCAL_FEATURES && (
+          <button className="btn btn-sm justify-between" onClick={onReview}>
+            {reviewOpen ? "Hide review" : "Review"} <span className="kbd">R</span>
+          </button>
+        )}
         {!(reviewOpen && reviewReady) && (
           <button className="btn btn-sm justify-between" onClick={onToggleHint}>
             {ui.showHint ? "Hide landing" : "Landing spot"} <span className="kbd">H</span>
@@ -1492,6 +1838,7 @@ function WatchControls({
 // ---------------- results ----------------
 function Results({
   r,
+  mobile = false,
   onRetry,
   onMenu,
   onWatch,
@@ -1500,6 +1847,7 @@ function Results({
   retryKey,
 }: {
   r: ResultData;
+  mobile?: boolean;
   onRetry: () => void;
   onMenu: () => void;
   onWatch: (() => void) | null;
@@ -1553,8 +1901,11 @@ function Results({
   ];
   if (r.finesseResets !== null) stats.push(["Finesse resets", String(r.finesseResets)]);
   return (
-    <div className="absolute" style={{ left: BX + 8, width: BW - 16, top: BY + BH / 2, transform: "translateY(-50%)" }}>
-      <div className="panel anim-in w-full !bg-[rgba(13,14,19,0.97)] p-5">
+    <div
+      className={mobile ? "anim-fade absolute inset-0 z-20 flex items-center justify-center overflow-y-auto bg-black/50 p-4" : "absolute"}
+      style={mobile ? undefined : { left: BX + 8, width: BW - 16, top: BY + BH / 2, transform: "translateY(-50%)" }}
+    >
+      <div className={`panel anim-in w-full !bg-[rgba(13,14,19,0.97)] p-5 ${mobile ? "my-auto max-w-[360px]" : ""}`}>
         <div className="flex items-center justify-between">
           <span className="label">{title}</span>
           {r.pb && <span className="label !text-accent">New PB</span>}
@@ -1640,7 +1991,13 @@ function Results({
           </button>
         </div>
         <div className="mt-2.5 truncate text-[11px] text-dim">
-          {r.savedId === null ? "Saving replay…" : r.savedId ? `Saved to replays/games/${r.savedId}` : "Not saved (no lines cleared)"}
+          {r.savedId === null
+            ? "Saving replay…"
+            : r.savedId
+              ? LOCAL_FEATURES
+                ? `Saved to replays/games/${r.savedId}`
+                : "Saved to My games"
+              : "Not saved (no lines cleared)"}
         </div>
       </div>
     </div>

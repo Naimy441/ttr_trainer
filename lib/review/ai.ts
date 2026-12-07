@@ -95,7 +95,7 @@ function callClaude<T extends z.ZodType>(schema: T, content: string, onChars: (n
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(process.env.CLAUDE_BIN || "claude", args, { cwd: os.tmpdir(), env, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(/*turbopackIgnore: true*/ process.env.CLAUDE_BIN || "claude", args, { cwd: os.tmpdir(), env, stdio: ["pipe", "pipe", "pipe"] });
     } catch (e) {
       reject(new ReviewError(`Couldn't start Claude Code: ${(e as Error).message}`, "auth"));
       return;

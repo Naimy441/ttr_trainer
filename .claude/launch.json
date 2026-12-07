@@ -1,6 +1,7 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "ttrtrain", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 3000 }
+    { "name": "ttrtrain", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 3000 },
+    { "name": "ttrtrain-web", "runtimeExecutable": "env", "runtimeArgs": ["TTR_LOCAL_FEATURES=0", "npx", "next", "dev", "-p", "3001"], "port": 3001 }
   ]
 }

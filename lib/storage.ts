@@ -1,5 +1,6 @@
 // Client-side replay storage. Primary: Next.js route writing real .ttr files to ./replays.
 // Fallback (e.g. static hosting): IndexedDB.
+import { LOCAL_FEATURES } from "./features";
 
 export type StoreKind = "game" | "library";
 
@@ -27,7 +28,7 @@ export interface StoredItem {
   reviewed?: boolean;
 }
 
-let serverOk: boolean | null = null;
+let serverOk: boolean | null = LOCAL_FEATURES ? null : false;
 
 // ---------- IndexedDB fallback ----------
 function idb(): Promise<IDBDatabase> {

@@ -13,10 +13,22 @@ const display = Chakra_Petch({
 export const metadata: Metadata = {
   title: "TTRTrain",
   description: "A fast, tactile block-stacking trainer. Load .ttr replays, watch them, and get coached piece by piece.",
+  applicationName: "TTRTrain",
+  appleWebApp: {
+    capable: true,
+    title: "TTRTrain",
+    statusBarStyle: "black-translucent",
+  },
+  formatDetection: { telephone: false },
 };
 
 export const viewport: Viewport = {
   themeColor: "#05060b",
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
+  userScalable: false,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

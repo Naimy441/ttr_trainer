@@ -6,7 +6,7 @@ import { sfx } from "@/lib/audio/sfx";
 import { BG_THEMES, BgSetting, DEFAULT_SETTINGS, KEY_LABELS, Settings, prettyCode } from "@/lib/settings";
 import { Segmented, Slider, Toggle } from "./ui";
 
-type Tab = "handling" | "controls" | "visual" | "audio" | "coach";
+type Tab = "handling" | "controls" | "touch" | "visual" | "audio" | "coach";
 
 export default function SettingsModal({
   settings,
@@ -49,14 +49,18 @@ export default function SettingsModal({
   const fr = (v: number) => `${v}f · ${Math.round((v * 1000) / 60)}ms`;
 
   return (
-    <div className="anim-fade fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-6" onMouseDown={onClose}>
-      <div className="panel anim-in flex h-[min(640px,90vh)] w-[min(800px,96vw)] overflow-hidden !bg-[rgba(13,14,19,0.98)]" onMouseDown={(e) => e.stopPropagation()}>
-        <nav className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-line p-3">
-          <div className="label mb-3 px-2">Settings</div>
+    <div className="anim-fade fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-0 sm:p-6" onMouseDown={onClose}>
+      <div
+        className="panel anim-in flex h-full w-full flex-col overflow-hidden !bg-[rgba(13,14,19,0.98)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:h-[min(640px,90vh)] sm:w-[min(800px,96vw)] sm:flex-row sm:pt-0 sm:pb-0"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <nav className="scroll-thin flex shrink-0 gap-0.5 overflow-x-auto border-b border-line p-2 sm:w-44 sm:flex-col sm:overflow-visible sm:border-b-0 sm:border-r sm:p-3">
+          <div className="label mb-3 hidden px-2 sm:block">Settings</div>
           {(
             [
               ["handling", "Handling"],
               ["controls", "Controls"],
+              ["touch", "Touch"],
               ["visual", "Visuals"],
               ["audio", "Audio"],
               ["coach", "Coach & profile"],
@@ -68,17 +72,17 @@ export default function SettingsModal({
                 sfx.uiClick();
                 setTab(t);
               }}
-              className={`px-3 py-2 text-left text-sm transition-colors ${tab === t ? "bg-white/10 text-ink" : "text-dim hover:text-ink"}`}
+              className={`shrink-0 whitespace-nowrap px-3 py-2 text-left text-sm transition-colors ${tab === t ? "bg-white/10 text-ink" : "text-dim hover:text-ink"}`}
             >
               {l}
             </button>
           ))}
-          <div className="flex-1" />
-          <button className="btn btn-sm btn-ghost text-dim" onClick={() => setSettings({ ...DEFAULT_SETTINGS, username: settings.username })}>
+          <div className="hidden flex-1 sm:block" />
+          <button className="btn btn-sm btn-ghost shrink-0 text-dim" onClick={() => setSettings({ ...DEFAULT_SETTINGS, username: settings.username })}>
             Reset to defaults
           </button>
         </nav>
-        <div className="scroll-thin flex-1 overflow-y-auto p-7">
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-4 sm:p-7">
           <div className="mb-5 flex items-center justify-between">
             <h2 className="font-display text-xl font-semibold capitalize">{tab === "coach" ? "Coach & profile" : tab}</h2>
             <button className="btn btn-sm btn-ghost" onClick={onClose}>
@@ -129,6 +133,57 @@ export default function SettingsModal({
                 <span className="kbd">Ctrl/⌘ Z</span> undo · <span className="kbd">Ctrl/⌘ ⇧ Z</span> redo · coach <span className="kbd">K</span> place for me ·{" "}
                 <span className="kbd">G</span> training wheels.
               </div>
+            </div>
+          )}
+
+          {tab === "touch" && (
+            <div className="divide-y divide-line">
+              <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 pb-4 text-sm">
+                <span className="text-dim">Drag left / right</span>
+                <span>Move (the piece follows your finger)</span>
+                <span className="text-dim">Flick left / right</span>
+                <span>Shift all the way to the wall</span>
+                <span className="text-dim">Tap right side</span>
+                <span>Rotate clockwise</span>
+                <span className="text-dim">Tap left side</span>
+                <span>Rotate counter-clockwise</span>
+                <span className="text-dim">Swipe up</span>
+                <span>Hold</span>
+                <span className="text-dim">Flick down</span>
+                <span>Hard drop</span>
+                <span className="text-dim">Drag down slowly</span>
+                <span>Soft drop (until you lift your finger)</span>
+              </div>
+              <Slider
+                label="Drag sensitivity"
+                value={settings.touchSens}
+                min={0.5}
+                max={2.5}
+                step={0.05}
+                onChange={(v) => setSettings({ ...settings, touchSens: v })}
+                format={(v) => `${v.toFixed(2)}×`}
+                hint="Higher moves the piece further for the same finger travel."
+              />
+              <Slider
+                label="Hard-drop flick speed"
+                value={settings.touchFlick}
+                min={0.5}
+                max={2.5}
+                step={0.05}
+                onChange={(v) => setSettings({ ...settings, touchFlick: v })}
+                format={(v) => (v < 0.9 ? `${v.toFixed(2)} · easy` : v > 1.5 ? `${v.toFixed(2)} · firm` : v.toFixed(2))}
+                hint="How fast a downward swipe must be to hard drop. Raise it if slow soft drops turn into hard drops."
+              />
+              <Slider
+                label="Wall flick speed"
+                value={settings.touchWallFlick}
+                min={0.8}
+                max={4}
+                step={0.05}
+                onChange={(v) => setSettings({ ...settings, touchWallFlick: v })}
+                format={(v) => (v >= 4 ? "off" : v.toFixed(2))}
+                hint="How fast a sideways flick must be to send the piece to the wall. Raise it if quick drags overshoot."
+              />
             </div>
           )}
 
