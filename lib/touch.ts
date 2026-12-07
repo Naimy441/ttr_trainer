@@ -3,6 +3,7 @@
 //   fast side flick   shift all the way to the wall (like DAS)
 //   tap               rotate: right half clockwise, left half counter-clockwise
 //   swipe up          hold
+//   two-finger swipe up   undo
 //   flick down        hard drop
 //   slow drag down    soft drop, held until the finger lifts (then drag sideways to tuck)
 // Every finger is tracked on its own, so one thumb can drag while the other taps to rotate.
@@ -15,6 +16,8 @@ export interface TouchSink {
   up(key: GameKey): void;
   /** Shift to the wall in one go (left = -1, right = 1). */
   toWall(dir: -1 | 1): void;
+  /** Two-finger swipe up. */
+  undo(): void;
 }
 
 export interface TouchTuning {
@@ -37,6 +40,8 @@ interface Gesture {
   axis: "h" | "v" | null;
   /** already sent to this wall during the gesture */
   wall: -1 | 0 | 1;
+  /** the other finger of a two-finger gesture (both landed together) */
+  pair: Gesture | null;
   acted: boolean;
   soft: boolean;
   held: boolean;
@@ -47,6 +52,7 @@ interface Gesture {
 const SLOP = 10; // px of movement before a touch stops being a tap
 const TAP_MS = 320;
 const VEL_WINDOW = 70; // ms used to measure flick speed
+const PAIR_MS = 250; // two fingers landing this close together form one two-finger gesture
 
 function velocity(g: Gesture): { vx: number; vy: number } {
   const s = g.samples;
@@ -70,19 +76,29 @@ export function attachTouch(el: HTMLElement, sink: TouchSink, tune: TouchTuning)
       el.setPointerCapture(e.pointerId);
     } catch {}
     const t = e.timeStamp || performance.now();
-    gs.set(e.pointerId, {
+    const g: Gesture = {
       x0: e.clientX,
       y0: e.clientY,
       t0: t,
       ax: e.clientX,
       axis: null,
       wall: 0,
+      pair: null,
       acted: false,
       soft: false,
       held: false,
       done: false,
       samples: [{ x: e.clientX, y: e.clientY, t }],
-    });
+    };
+    // a second finger that lands right after an idle first one → two-finger gesture
+    for (const o of gs.values()) {
+      if (!o.pair && !o.done && !o.acted && t - o.t0 < PAIR_MS) {
+        o.pair = g;
+        g.pair = o;
+        break;
+      }
+    }
+    gs.set(e.pointerId, g);
   };
 
   const onMove = (e: PointerEvent) => {
@@ -99,6 +115,17 @@ export function attachTouch(el: HTMLElement, sink: TouchSink, tune: TouchTuning)
     const dx = x - g.x0,
       dy = y - g.y0;
     const cell = tune.cellPx();
+
+    // two fingers: only a swipe up (undo) counts
+    if (g.pair) {
+      const o = g.pair;
+      const oy = o.samples[o.samples.length - 1].y - o.y0;
+      if (dy < -cell * 1.2 && oy < -cell * 0.8) {
+        sink.undo();
+        g.done = o.done = true;
+      }
+      return;
+    }
     if (!g.axis && Math.hypot(dx, dy) > SLOP) {
       g.axis = Math.abs(dx) >= Math.abs(dy) ? "h" : "v";
       g.ax = g.x0;
@@ -165,6 +192,11 @@ export function attachTouch(el: HTMLElement, sink: TouchSink, tune: TouchTuning)
     const g = gs.get(e.pointerId);
     if (!g) return;
     gs.delete(e.pointerId);
+    if (g.pair) {
+      // the other finger can't start a gesture of its own once this one lifts
+      g.pair.done = true;
+      return;
+    }
     if (g.soft) sink.up("softDrop");
     if (g.done || cancelled) return;
     const now = e.timeStamp || performance.now();

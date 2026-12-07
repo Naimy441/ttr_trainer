@@ -149,6 +149,8 @@ export default function SettingsModal({
                 <span>Rotate counter-clockwise</span>
                 <span className="text-dim">Swipe up</span>
                 <span>Hold</span>
+                <span className="text-dim">Two-finger swipe up</span>
+                <span>Undo</span>
                 <span className="text-dim">Flick down</span>
                 <span>Hard drop</span>
                 <span className="text-dim">Drag down slowly</span>

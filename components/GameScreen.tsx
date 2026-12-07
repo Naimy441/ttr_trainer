@@ -468,6 +468,12 @@ export default function GameScreen({
         },
         down: (k) => s0()?.keyDown(k, performance.now()),
         up: (k) => s0()?.keyUp(k, performance.now()),
+        undo: () => {
+          const s = s0();
+          if (!s || s.paused) return;
+          s.undo();
+          syncCoach();
+        },
         toWall: (dir) => {
           const s = s0();
           if (!s) return;
@@ -489,7 +495,7 @@ export default function GameScreen({
         wallFlick: () => (settingsRef.current.touchWallFlick >= 4 ? Infinity : settingsRef.current.touchWallFlick),
       }
     );
-  }, [mobile, isWatch]);
+  }, [mobile, isWatch, syncCoach]);
 
   useEffect(() => {
     const r = rendRef.current;

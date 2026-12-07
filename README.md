@@ -33,6 +33,7 @@ On a touch screen the game switches to a mobile layout: the board takes the full
 | Tap right half | Rotate clockwise |
 | Tap left half | Rotate counter-clockwise |
 | Swipe up | Hold |
+| Two-finger swipe up | Undo (the game then doesn't count for a PB) |
 | Flick down | Hard drop |
 | Drag down slowly | Soft drop, until you lift your finger |
 
