@@ -246,8 +246,7 @@ export class LiveSession {
         this.judgedLocal++;
         continue;
       }
-      const ok = exp.type === p.type && exp.cells.join() === p.cells.join();
-      if (ok) {
+      if (this.matchesPro(p)) {
         if (!c.misses.has(p.index) && !c.hinted.has(p.index)) {
           c.firstTry++;
           c.streak++;
@@ -278,6 +277,9 @@ export class LiveSession {
     while (this.finesseChecked < e.placements.length) {
       const i = this.finesseChecked;
       const p = e.placements[i];
+      // In coach mode, a placement off the pro's spot is the coach's to reject; judging its
+      // finesse would put a REDO ghost on the wrong spot and hide the coach's correction.
+      if (this.coach && !this.matchesPro(p)) return;
       const miss = this.finesseFault(p);
       if (!miss) {
         this.finesseChecked++;
@@ -294,6 +296,12 @@ export class LiveSession {
       this.events.push({ t: "finesse", miss });
       return;
     }
+  }
+
+  /** True when there is no pro placement to compare against, or this one lands where the pro did. */
+  private matchesPro(p: Placement): boolean {
+    const exp = this.coach?.expected[p.index];
+    return !exp || (exp.type === p.type && exp.cells.join() === p.cells.join());
   }
 
   private finesseFault(p: Placement): FinesseMiss | null {
