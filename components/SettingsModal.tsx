@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { GameKey } from "@/lib/engine/engine";
 import { sfx } from "@/lib/audio/sfx";
-import { BG_THEMES, BgSetting, DEFAULT_SETTINGS, KEY_LABELS, Settings, prettyCode } from "@/lib/settings";
+import { BG_THEMES, BgSetting, DEFAULT_SETTINGS, KEY_LABELS, PIECES_40L, Settings, paceTime, prettyCode } from "@/lib/settings";
 import { Segmented, Slider, Toggle } from "./ui";
 
 type Tab = "handling" | "controls" | "touch" | "visual" | "audio" | "coach";
@@ -296,6 +296,20 @@ export default function SettingsModal({
               <Toggle label="Training wheels" hint="Always show a faint outline of where the pro put each piece." value={settings.coachGhost} onChange={(v) => setSettings({ ...settings, coachGhost: v })} />
               <Toggle label="Show key sequence in hints" hint="The fastest inputs (finesse) to reach the pro's spot." value={settings.coachKeys} onChange={(v) => setSettings({ ...settings, coachKeys: v })} />
               <Toggle label="Finesse mode" hint="Any piece placed with more key presses than needed is reset, and the right keys are shown. Toggle in game with F." value={settings.finesseMode} onChange={(v) => setSettings({ ...settings, finesseMode: v })} />
+              <Slider
+                label="Piece timer"
+                value={settings.coachPace}
+                min={0}
+                max={2.5}
+                step={0.01}
+                onChange={(v) => setSettings({ ...settings, coachPace: v })}
+                format={(v) => (v === 0 ? "off" : `${v.toFixed(2)} PPS · ${paceTime(v)} 40L`)}
+                hint={
+                  settings.coachPace > 0
+                    ? `Each piece gets ${(1 / settings.coachPace).toFixed(2)} s. If you don't place it in time, it resets. Time assumes ${PIECES_40L} pieces.`
+                    : "Set a pace in pieces per second. Any piece not placed in time is reset."
+                }
+              />
             </div>
           )}
         </div>

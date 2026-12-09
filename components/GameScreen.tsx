@@ -11,7 +11,7 @@ import { BH, BOARD_CROP, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, H
 import { attachTouch } from "@/lib/touch";
 import { useMobile } from "@/lib/useMobile";
 import { sfx } from "@/lib/audio/sfx";
-import { Settings, prettyCode, submitPB, loadPBs } from "@/lib/settings";
+import { Settings, paceTime, prettyCode, submitPB, loadPBs } from "@/lib/settings";
 import { fmtTime } from "@/lib/storage";
 import { bgPulse } from "./Background";
 import { Logo, MiniPiece } from "./ui";
@@ -70,6 +70,7 @@ interface ResultData {
   proName: string | null;
   coach: null | { accuracy: number; firstTry: number; judged: number; misses: [number, number][]; bestStreak: number };
   finesseResets: number | null;
+  timerResets: { pace: number; count: number } | null;
   savedId: string | null;
 }
 
@@ -86,6 +87,9 @@ interface CoachUi {
   path: Action[] | null;
   proKeys: string[];
   done: boolean;
+  /** pieces this coach run covers (from the start piece to the end of the replay) */
+  runPieces: number;
+  timeouts: number;
 }
 
 interface WatchUi {
@@ -317,6 +321,8 @@ export default function GameScreen({
       path,
       proKeys: exp?.keys ?? [],
       done: !exp,
+      runPieces: c.expected.length - c.startPiece,
+      timeouts: s.timeouts,
     });
   }, []);
 
@@ -398,6 +404,7 @@ export default function GameScreen({
             }
           : null,
         finesseResets: s.finesse || s.finesseResets ? s.finesseResets : null,
+        timerResets: c && (s.pace || s.timeouts) ? { pace: s.pace, count: s.timeouts } : null,
         savedId: null,
       };
       void proPl;
@@ -530,6 +537,7 @@ export default function GameScreen({
         countdown: st.countdown,
       });
       sessRef.current.finesse = st.finesseMode;
+      sessRef.current.pace = st.coachPace;
       watchRef.current = null;
       syncCoach();
       setFinesseUi(st.finesseMode ? { miss: null, resets: 0, clean: 0 } : null);
@@ -554,6 +562,15 @@ export default function GameScreen({
     if (!s.finesse) s.finesseMiss = null;
     setFinesseUi(s.finesse ? { miss: null, resets: s.finesseResets, clean: s.engine.s.stats.perfectPieces } : null);
   }, [settings.finesseMode]);
+
+  // the coach piece timer can be changed mid-game (settings); a new pace starts a fresh clock
+  useEffect(() => {
+    const s = sessRef.current;
+    if (!s || s.pace === settings.coachPace) return;
+    s.pace = settings.coachPace;
+    s.pieceClock = s.engine.time;
+    syncCoach();
+  }, [settings.coachPace, syncCoach]);
 
   // closing / reloading the tab still saves the game in progress
   useEffect(() => {
@@ -681,6 +698,12 @@ export default function GameScreen({
             finesseChanged = true;
           } else if (ev.t === "wrong") {
             r.wrong(ev.cells);
+            sfx.coachWrong();
+            const c = s.coach!;
+            const auto = st.coachAutoHint;
+            if (auto > 0 && (c.misses.get(ev.index) ?? 0) >= auto) s.revealHint();
+            coachChanged = true;
+          } else if (ev.t === "timeout") {
             sfx.coachWrong();
             const c = s.coach!;
             const auto = st.coachAutoHint;
@@ -853,6 +876,16 @@ export default function GameScreen({
           setText("pace", `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(2)}`);
           const el = hudRefs.current["pace"];
           if (el) el.style.color = d <= 0 ? "#9be7b0" : "#f4a3ad";
+        }
+      }
+      // coach piece timer
+      const left = s?.paceLeft() ?? null;
+      if (s && left !== null) {
+        setText("paceLeft", `${((left * s.paceFrames) / 60).toFixed(1)}s`);
+        const bar = hudRefs.current["paceBar"];
+        if (bar) {
+          bar.style.width = `${left * 100}%`;
+          bar.style.background = left < 0.25 ? "#f4a3ad" : left < 0.5 ? "#f5d08a" : "#9be7b0";
         }
       }
       // watch: keys overlay
@@ -1212,6 +1245,15 @@ export default function GameScreen({
             )}
           </div>
         )}
+        {config.kind === "coach" && coachUi && !coachUi.done && settings.coachPace > 0 && (
+          <div className="mx-2 mt-1.5 flex shrink-0 items-center gap-2 text-[11px]">
+            <div className="h-[3px] flex-1 bg-white/10">
+              <span className="block h-full" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["paceBar"] = el)} />
+            </div>
+            <span className="num w-9 text-right text-ink" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["paceLeft"] = el)} />
+            <span className={`num ${coachUi.timeouts ? "text-rose-300" : "text-dim"}`}>{coachUi.timeouts}×</span>
+          </div>
+        )}
         {finesseUi && !isWatch && config.kind !== "coach" && (
           <div className={`panel mx-2 mt-2 flex shrink-0 items-center justify-between gap-2 px-3 py-2 text-xs ${fm ? "bg-rose-500/[0.1]" : ""}`}>
             <span className={fm ? "text-rose-300" : "text-dim"}>
@@ -1396,6 +1438,7 @@ export default function GameScreen({
             x={sideX}
             w={sideW}
             hintKey={kb("hint")}
+            bindHud={(k) => (el) => void (hudRefs.current[k] = el)}
             onHint={() => {
               const s = sessRef.current;
               if (!s?.coach) return;
@@ -1613,12 +1656,14 @@ function CoachPanel({
   onHint,
   onAuto,
   onGhost,
+  bindHud,
 }: {
   ui: CoachUi;
   settings: Settings;
   x: number;
   w: number;
   hintKey: string;
+  bindHud: (k: string) => (el: HTMLSpanElement | null) => void;
   onHint: () => void;
   onAuto: () => void;
   onGhost: () => void;
@@ -1695,6 +1740,25 @@ function CoachPanel({
           </>
         )}
       </div>
+      {settings.coachPace > 0 && !ui.done && (
+        <div className="border-t border-line px-3.5 py-3">
+          <div className="flex items-baseline justify-between text-xs">
+            <span className="text-dim">Timer · {settings.coachPace.toFixed(2)} PPS</span>
+            <span className="num text-ink" ref={bindHud("paceLeft")} />
+          </div>
+          <div className="mt-2 h-[3px] bg-white/10">
+            <span className="block h-full" ref={bindHud("paceBar")} />
+          </div>
+          <div className="num mt-1.5 flex justify-between text-[11px] text-dim">
+            <span>
+              {ui.runPieces} pieces ≈ {paceTime(settings.coachPace, ui.runPieces)}
+            </span>
+            <span className={ui.timeouts ? "text-rose-300" : ""}>
+              {ui.timeouts} timeout{ui.timeouts === 1 ? "" : "s"}
+            </span>
+          </div>
+        </div>
+      )}
       <button className="flex items-center justify-between border-t border-line px-3.5 py-2.5 text-xs text-dim hover:text-ink" onClick={onGhost}>
         <span>
           Always show spot <span className="kbd ml-1">G</span>
@@ -1906,6 +1970,7 @@ function Results({
     [r.mode === "blitz" ? "Lines" : "Score", r.mode === "blitz" ? String(r.lines) : r.score.toLocaleString()],
   ];
   if (r.finesseResets !== null) stats.push(["Finesse resets", String(r.finesseResets)]);
+  if (r.timerResets) stats.push([`Timeouts · ${r.timerResets.pace.toFixed(2)} PPS`, String(r.timerResets.count)]);
   return (
     <div
       className={mobile ? "anim-fade absolute inset-0 z-20 flex items-center justify-center overflow-y-auto bg-black/50 p-4" : "absolute"}

@@ -46,6 +46,7 @@ export interface Settings {
   coachGhost: boolean; // always show pro ghost
   coachKeys: boolean; // show optimal key sequence with hints
   finesseMode: boolean; // reject placements that used extra key presses
+  coachPace: number; // coach piece timer in pieces per second, 0 = off
   touchSens: number; // touch: horizontal drag sensitivity (1 = one cell of finger travel per cell)
   touchFlick: number; // touch: downward speed (px/ms) that counts as a hard-drop flick
   touchWallFlick: number; // touch: sideways speed (px/ms) that shifts to the wall
@@ -80,6 +81,7 @@ export const DEFAULT_SETTINGS: Settings = {
   coachGhost: false,
   coachKeys: true,
   finesseMode: false,
+  coachPace: 0,
   touchSens: 1.15,
   touchFlick: 1.1,
   touchWallFlick: 1.6,
@@ -177,4 +179,13 @@ export function submitPB(mode: string, value: number, lowerIsBetter: boolean): b
     } catch {}
   }
   return better;
+}
+
+/** Pieces in a typical 40-line run, used to turn a pace into an expected time. */
+export const PIECES_40L = 101;
+
+/** "2:40" for the time `pieces` take at `pps` pieces per second. */
+export function paceTime(pps: number, pieces = PIECES_40L): string {
+  const sec = Math.round(pieces / pps);
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 }

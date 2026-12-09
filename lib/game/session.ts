@@ -47,6 +47,7 @@ export type SessionEvent =
   | { t: "wrong"; cells: [number, number][]; index: number }
   | { t: "right"; cells: [number, number][]; index: number }
   | { t: "undo" }
+  | { t: "timeout"; index: number }
   | { t: "start" }
   | { t: "end" };
 
@@ -77,6 +78,12 @@ export class LiveSession {
   finesseResets = 0;
   finesseMiss: FinesseMiss | null = null;
   private finesseChecked = 0;
+  /** Coach piece timer: target pieces per second (0 = off). A piece not placed within 1/pace s is reset. */
+  pace = 0;
+  timeouts = 0;
+  /** Engine time (frames) when the current piece's clock started. */
+  pieceClock = 0;
+  private clockCount = 0;
 
   constructor(opts: GameOptions, o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; countdown: boolean }) {
     this.opts = structuredCloneOpts(opts);
@@ -191,6 +198,40 @@ export class LiveSession {
     if (this.phase !== "playing") return;
     this.engine.advanceTo(this.frames(now));
     this.afterStep();
+    this.checkPace();
+  }
+
+  /** Frames each piece gets at the current pace, or 0 when the timer is off. */
+  get paceFrames(): number {
+    return this.pace > 0 && this.coach && this.expectedNow() ? 60 / this.pace : 0;
+  }
+
+  /** 0..1 of the current piece's time left, or null when the timer is off. */
+  paceLeft(): number | null {
+    const lim = this.paceFrames;
+    if (!lim) return null;
+    if (this.phase !== "playing") return 1;
+    return Math.max(0, 1 - (this.engine.time - this.pieceClock) / lim);
+  }
+
+  private checkPace() {
+    const lim = this.paceFrames;
+    if (!lim || this.phase !== "playing" || this.engine.s.over) return;
+    if (this.engine.time - this.pieceClock < lim) return;
+    const c = this.coach!;
+    const i = this.engine.placements.length;
+    const index = this.globalPiece;
+    c.misses.set(index, (c.misses.get(index) ?? 0) + 1);
+    c.streak = 0;
+    this.restore(this.undoStack[i]);
+    this.undoStack.length = i + 1;
+    this.redoStack.length = 0;
+    this.judgedLocal = Math.min(this.judgedLocal, i);
+    this.finesseChecked = Math.min(this.finesseChecked, i);
+    this.finesseMiss = null;
+    this.dirty = true;
+    this.timeouts++;
+    this.events.push({ t: "timeout", index });
   }
 
   private apply(type: "keydown" | "keyup", key: GameKey, t: number, hoisted = false) {
@@ -229,6 +270,10 @@ export class LiveSession {
     if (this.finesse) this.checkFinesse();
     else this.finesseChecked = e.placements.length;
     if (this.coach) this.judge();
+    if (e.placements.length !== this.clockCount) {
+      this.clockCount = e.placements.length;
+      this.pieceClock = e.time;
+    }
     if (e.s.over && this.phase === "playing") {
       this.phase = "ended";
       this.events.push({ t: "end" });
@@ -338,6 +383,9 @@ export class LiveSession {
   private restore(snap: EngineState) {
     this.engine.restore(snap, true, true);
     this.engine.resetActive();
+    // every rewind (wrong spot, finesse, timeout, undo) gives the piece a fresh clock
+    this.clockCount = this.engine.placements.length;
+    this.pieceClock = this.engine.time;
     // the physical keys still held keep their state; make sure soft drop / DAS state is coherent
     if (this.phase === "ended" && !this.engine.s.over) this.phase = "playing";
   }
