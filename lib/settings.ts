@@ -46,6 +46,7 @@ export interface Settings {
   coachGhost: boolean; // always show pro ghost
   coachKeys: boolean; // show optimal key sequence with hints
   finesseMode: boolean; // reject placements that used extra key presses
+  burstMode: boolean; // play in bursts of the visible queue, the game frozen in between
   coachPace: number; // coach piece timer in pieces per second, 0 = off
   touchSens: number; // touch: horizontal drag sensitivity (1 = one cell of finger travel per cell)
   touchFlick: number; // touch: downward speed (px/ms) that counts as a hard-drop flick
@@ -81,6 +82,7 @@ export const DEFAULT_SETTINGS: Settings = {
   coachGhost: false,
   coachKeys: true,
   finesseMode: false,
+  burstMode: false,
   coachPace: 0,
   touchSens: 1.15,
   touchFlick: 1.1,

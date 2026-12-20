@@ -6,7 +6,7 @@ import { ACTION_LABEL, Action } from "@/lib/engine/finesse";
 import { PieceType } from "@/lib/engine/pieces";
 import { ReplayPlayer, structuredCloneOpts } from "@/lib/engine/replay";
 import { randomSeed } from "@/lib/engine/rng";
-import { FinesseMiss, LiveSession, LoadedReplay } from "@/lib/game/session";
+import { BurstRun, FinesseMiss, LiveSession, LoadedReplay } from "@/lib/game/session";
 import { BH, BOARD_CROP, BW, BX, BY, HOLD, LH, LW, NEXT, Renderer, RenderView, HintGhost, ReviewOverlay } from "@/lib/render/renderer";
 import { attachTouch } from "@/lib/touch";
 import { useMobile } from "@/lib/useMobile";
@@ -71,7 +71,15 @@ interface ResultData {
   coach: null | { accuracy: number; firstTry: number; judged: number; misses: [number, number][]; bestStreak: number };
   finesseResets: number | null;
   timerResets: { pace: number; count: number } | null;
+  bursts: null | { count: number; bestMs: number; avgMs: number; pps: number; redos: number };
   savedId: string | null;
+}
+
+interface BurstUi {
+  waiting: boolean;
+  runs: BurstRun[];
+  redos: number;
+  canRedo: boolean;
 }
 
 interface CoachUi {
@@ -206,6 +214,7 @@ export default function GameScreen({
   const [coachUi, setCoachUi] = useState<CoachUi | null>(null);
   const [finesseUi, setFinesseUi] = useState<{ miss: FinesseMiss | null; resets: number; clean: number } | null>(null);
   const [watchUi, setWatchUi] = useState<WatchUi | null>(null);
+  const [burstUi, setBurstUi] = useState<BurstUi | null>(null);
   const [runId, setRunId] = useState(0);
   const [paused, setPaused] = useState(false);
   const [scale, setScale] = useState(1);
@@ -299,6 +308,8 @@ export default function GameScreen({
   // ---------- coach ui sync ----------
   const syncCoach = useCallback(() => {
     const s = sessRef.current;
+    const b = s?.burst;
+    setBurstUi(b ? { waiting: b.waiting, runs: b.runs.slice(), redos: b.redos, canRedo: s!.canRedoBurst } : null);
     if (!s?.coach) {
       setCoachUi(null);
       return;
@@ -361,14 +372,14 @@ export default function GameScreen({
     async (s: LiveSession) => {
       const e = s.engine;
       const st = e.s.stats;
-      const t = e.s.overTime;
+      const t = s.burst && s.opts.mode !== "blitz" ? s.burstFrames : e.s.overTime;
       const timeMs = t * MS;
       const reason = e.s.over ?? "retry";
       let pb = false;
       const pbs = loadPBs();
       const prevPb = pbs[s.opts.mode]?.value ?? null;
       const completed = (s.opts.mode === "40l" && reason === "clear") || (s.opts.mode === "blitz" && reason === "timeup");
-      if (completed && !s.coach && s.undos === 0 && s.finesseResets === 0) {
+      if (completed && !s.coach && s.undos === 0 && s.finesseResets === 0 && !s.burstUsed) {
         pb = submitPB(s.opts.mode, s.opts.mode === "40l" ? timeMs : st.score, s.opts.mode === "40l");
         if (pb && prevPb !== null) sfx.personalBest();
       }
@@ -405,6 +416,7 @@ export default function GameScreen({
           : null,
         finesseResets: s.finesse || s.finesseResets ? s.finesseResets : null,
         timerResets: c && (s.pace || s.timeouts) ? { pace: s.pace, count: s.timeouts } : null,
+        bursts: burstSummary(s),
         savedId: null,
       };
       void proPl;
@@ -534,8 +546,10 @@ export default function GameScreen({
         source: src,
         coach: config.kind === "coach",
         startPiece: config.kind === "coach" ? config.startPiece : 0,
-        countdown: st.countdown,
+        // burst mode starts frozen, waiting for the first burst
+        countdown: st.countdown && !st.burstMode,
       });
+      sessRef.current.setBurst(st.burstMode, performance.now());
       sessRef.current.finesse = st.finesseMode;
       sessRef.current.pace = st.coachPace;
       watchRef.current = null;
@@ -562,6 +576,14 @@ export default function GameScreen({
     if (!s.finesse) s.finesseMiss = null;
     setFinesseUi(s.finesse ? { miss: null, resets: s.finesseResets, clean: s.engine.s.stats.perfectPieces } : null);
   }, [settings.finesseMode]);
+
+  // burst mode can be switched mid-game (B)
+  useEffect(() => {
+    const s = sessRef.current;
+    if (!s) return;
+    s.setBurst(settings.burstMode, performance.now());
+    syncCoach();
+  }, [settings.burstMode, syncCoach]);
 
   // the coach piece timer can be changed mid-game (settings); a new pace starts a fresh clock
   useEffect(() => {
@@ -717,6 +739,9 @@ export default function GameScreen({
             sfx.undo();
             coachChanged = true;
             setResult(null);
+          } else if (ev.t === "burst") {
+            sfx.coachRight();
+            coachChanged = true;
           } else if (ev.t === "end") {
             void finish(s);
           }
@@ -727,6 +752,7 @@ export default function GameScreen({
           lastClean = s.engine.s.stats.perfectPieces;
           setFinesseUi({ miss: s.finesseMiss, resets: s.finesseResets, clean: lastClean });
         }
+        if (coachChanged && !s.coach) syncCoach();
         if (s.coach && (coachChanged || s.globalPiece !== lastPieceSeen)) {
           lastPieceSeen = s.globalPiece;
           syncCoach();
@@ -832,8 +858,8 @@ export default function GameScreen({
       const hs = hudShakeRef.current;
       if (hs) hs.style.transform = `translate3d(${r.bump.x.toFixed(2)}px, ${r.bump.y.toFixed(2)}px, 0)`;
 
-      // HUD
-      const t = es.over ? es.overTime : es.time;
+      // HUD (burst mode times only the kept bursts; Blitz keeps the engine clock that ends the game)
+      const t = s?.burst && engine.opts.mode !== "blitz" ? s.burstFrames : es.over ? es.overTime : es.time;
       const stt = es.stats;
       const secs = (t * MS) / 1000;
       const md = engine.opts.mode;
@@ -879,6 +905,12 @@ export default function GameScreen({
           const el = hudRefs.current["pace"];
           if (el) el.style.color = d <= 0 ? "#9be7b0" : "#f4a3ad";
         }
+      }
+      // burst clock
+      const bs = s?.burst;
+      if (bs) {
+        const f = bs.waiting ? 0 : engine.time - bs.startTime;
+        setText("burstTime", ((f * MS) / 1000).toFixed(3));
       }
       // coach piece timer
       const left = s?.paceLeft() ?? null;
@@ -995,6 +1027,10 @@ export default function GameScreen({
       if (e.metaKey) return;
       const action = map.get(e.code);
       if (e.code === "KeyP" && !action && !e.repeat) {
+        if (!s.paused && s.burst?.waiting && s.startBurst(now)) {
+          syncCoach();
+          return;
+        }
         if (s.paused) s.resume(now);
         else s.pause(now);
         setPaused(s.paused);
@@ -1009,6 +1045,14 @@ export default function GameScreen({
           setSettings({ ...settingsRef.current, coachGhost: !settingsRef.current.coachGhost });
         } else if (e.code === "KeyF" && !e.repeat) {
           setSettings({ ...settingsRef.current, finesseMode: !settingsRef.current.finesseMode });
+        } else if (e.code === "KeyB" && !e.repeat) {
+          setSettings({ ...settingsRef.current, burstMode: !settingsRef.current.burstMode });
+        } else if ((e.code === "Enter" || e.code === "NumpadEnter") && !e.repeat && s.burst) {
+          e.preventDefault();
+          if (s.startBurst(now)) syncCoach();
+        } else if (e.code === "Backspace" && !e.repeat && s.burst) {
+          e.preventDefault();
+          if (s.redoBurst()) syncCoach();
         }
         return;
       }
@@ -1084,6 +1128,12 @@ export default function GameScreen({
   const sideX = NEXT.x + NEXT.w + 16;
   const sideW = LW - sideX - 10;
 
+  const startBurst = () => {
+    if (sessRef.current?.startBurst(performance.now())) syncCoach();
+  };
+  const redoBurst = () => {
+    if (sessRef.current?.redoBurst()) syncCoach();
+  };
   const pauseGame = () => {
     const s = sessRef.current;
     if (!s || s.phase === "ended") return;
@@ -1172,7 +1222,9 @@ export default function GameScreen({
           <div className="panel flex min-w-0 flex-1 flex-col justify-center px-2.5 py-1">
             <div className="flex items-baseline justify-between gap-1">
               <span className="label truncate !text-[9px] !tracking-[0.14em]">{modeLabel}</span>
-              {finesseUi && !isWatch && <span className="label !text-[9px] !text-accent">Finesse</span>}
+              {!isWatch && (finesseUi || burstUi) && (
+                <span className="label !text-[9px] !text-accent">{[finesseUi && "Finesse", burstUi && "Burst"].filter(Boolean).join(" · ")}</span>
+              )}
             </div>
             <div className="num whitespace-nowrap text-[22px] leading-[1.05] text-white">
               <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["time"] = el)}>0:00</span>
@@ -1215,6 +1267,11 @@ export default function GameScreen({
             <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
           </div>
           {!isWatch && <div ref={touchRef} className="absolute inset-0" style={{ touchAction: "none" }} />}
+          {burstUi?.waiting && !paused && !result && (
+            <div className="pointer-events-none absolute inset-x-0 top-[28%] flex justify-center">
+              <BurstPrompt ui={burstUi} mobile onStart={startBurst} onRedo={redoBurst} />
+            </div>
+          )}
         </div>
 
         {/* mode strip */}
@@ -1327,6 +1384,10 @@ export default function GameScreen({
                 Finesse mode
                 <span className={`h-3 w-3 rounded-[2px] border ${finesseUi ? "border-ink bg-ink" : "border-white/30"}`} />
               </button>
+              <button className="btn h-11 justify-between" onClick={() => setSettings({ ...settings, burstMode: !settings.burstMode })}>
+                Burst mode
+                <span className={`h-3 w-3 rounded-[2px] border ${burstUi ? "border-ink bg-ink" : "border-white/30"}`} />
+              </button>
               <button className="btn h-11 justify-center" onClick={onOpenSettings}>
                 Settings
               </button>
@@ -1366,6 +1427,7 @@ export default function GameScreen({
               {mode === "40l" ? "40L" : mode}
               {config.kind === "coach" ? " · Coach" : config.kind === "watch" ? " · Replay" : src ? " · Seed" : ""}
               {finesseUi && !isWatch ? " · Finesse" : ""}
+              {burstUi && !isWatch ? " · Burst" : ""}
             </span>
             {src && <span className="ml-2 text-dim">{src.rep.meta.username}</span>}
           </span>
@@ -1393,6 +1455,12 @@ export default function GameScreen({
                 press <span className="kbd">P</span> to resume
               </span>
             </span>
+          </div>
+        )}
+
+        {burstUi?.waiting && !paused && !result && (
+          <div className="pointer-events-none absolute flex justify-center" style={{ left: BX, width: BW, top: BY + BH * 0.3 }}>
+            <BurstPrompt ui={burstUi} />
           </div>
         )}
 
@@ -1460,13 +1528,16 @@ export default function GameScreen({
         )}
 
         {!isWatch && (
-          <FinessePanel
-            ui={finesseUi}
-            x={sideX}
-            w={sideW}
-            bottom={LH - (BY + BH)}
-            onToggle={() => setSettings({ ...settings, finesseMode: !settings.finesseMode })}
-          />
+          <div className="absolute flex flex-col gap-2" style={{ left: sideX, bottom: LH - (BY + BH), width: sideW }}>
+            <BurstPanel
+              ui={burstUi}
+              bindHud={(k) => (el) => void (hudRefs.current[k] = el)}
+              onStart={startBurst}
+              onRedo={redoBurst}
+              onToggle={() => setSettings({ ...settings, burstMode: !settings.burstMode })}
+            />
+            <FinessePanel ui={finesseUi} onToggle={() => setSettings({ ...settings, finesseMode: !settings.finesseMode })} />
+          </div>
         )}
 
         {isWatch && watchUi && (
@@ -1561,18 +1632,117 @@ function MobilePieceBox({ label, type, gray = false }: { label: string; type: Pi
   );
 }
 
+// ---------------- burst mode ----------------
+function burstSummary(s: LiveSession): ResultData["bursts"] {
+  const b = s.burst;
+  if (!b || !b.runs.length) return null;
+  const ms = b.runs.map((r) => r.frames * MS);
+  const total = ms.reduce((a, x) => a + x, 0);
+  const pieces = b.runs.reduce((a, r) => a + r.pieces, 0);
+  return { count: ms.length, bestMs: Math.min(...ms), avgMs: total / ms.length, pps: pieces / Math.max(0.001, total / 1000), redos: b.redos };
+}
+
+const runSecs = (r: BurstRun) => (r.frames * MS) / 1000;
+const runPps = (r: BurstRun) => r.pieces / Math.max(0.001, runSecs(r));
+
+/** Shown on the board while the game waits for the next burst. */
+function BurstPrompt({ ui, mobile, onStart, onRedo }: { ui: BurstUi; mobile?: boolean; onStart?: () => void; onRedo?: () => void }) {
+  const last = ui.runs[ui.runs.length - 1] ?? null;
+  return (
+    <div className="panel anim-fade flex flex-col items-center gap-1.5 !bg-[rgba(13,14,19,0.9)] px-5 py-3.5 text-center">
+      <span className="label !text-[10px] !text-accent">Burst {ui.runs.length + 1}</span>
+      {last && (
+        <span className="num text-xs text-dim">
+          last <span className="text-ink">{runSecs(last).toFixed(3)}s</span> · {runPps(last).toFixed(2)} pps
+        </span>
+      )}
+      {mobile ? (
+        <div className="pointer-events-auto mt-1 flex gap-2">
+          {ui.canRedo && (
+            <button className="btn h-10 px-4" onClick={onRedo}>
+              Redo
+            </button>
+          )}
+          <button className="btn btn-primary h-10 px-6" onClick={onStart}>
+            Go
+          </button>
+        </div>
+      ) : (
+        <span className="text-xs text-dim">
+          <span className="kbd">Enter</span> go{ui.canRedo && <> · <span className="kbd">Bksp</span> redo</>}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function BurstPanel({
+  ui,
+  bindHud,
+  onStart,
+  onRedo,
+  onToggle,
+}: {
+  ui: BurstUi | null;
+  bindHud: (k: string) => (el: HTMLSpanElement | null) => void;
+  onStart: () => void;
+  onRedo: () => void;
+  onToggle: () => void;
+}) {
+  const blurAfter = (f: () => void) => (e: React.MouseEvent<HTMLButtonElement>) => {
+    f();
+    e.currentTarget.blur(); // keep Space/Enter for the game
+  };
+  const recent = ui ? ui.runs.slice(-5).reverse() : [];
+  const best = ui && ui.runs.length ? Math.min(...ui.runs.map((r) => r.frames)) : null;
+  return (
+    <div className="panel flex flex-col">
+      {ui && (
+        <div className="px-3.5 py-3">
+          <div className="flex items-baseline justify-between">
+            <span className="label">Burst {ui.runs.length + 1}</span>
+            <span className={`num text-[15px] ${ui.waiting ? "text-dim" : "text-white"}`}>
+              <span ref={bindHud("burstTime")}>0.000</span>s
+            </span>
+          </div>
+          {recent.length > 0 && (
+            <div className="num mt-2 space-y-0.5 text-xs">
+              {recent.map((r, i) => (
+                <div key={ui.runs.length - i} className="flex justify-between">
+                  <span className="text-dim">#{ui.runs.length - i}</span>
+                  <span className={r.frames === best ? "text-accent" : "text-ink"}>
+                    {runSecs(r).toFixed(3)}s <span className="text-dim">· {r.pieces}p · {runPps(r).toFixed(2)}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="mt-2.5 flex gap-1.5">
+            <button className="btn btn-sm h-8 flex-1 justify-center" disabled={!ui.waiting} onClick={blurAfter(onStart)}>
+              Go <span className="kbd ml-1">Enter</span>
+            </button>
+            <button className="btn btn-sm h-8 flex-1 justify-center" disabled={!ui.canRedo} onClick={blurAfter(onRedo)}>
+              Redo <span className="kbd ml-1">Bksp</span>
+            </button>
+          </div>
+        </div>
+      )}
+      <button className={`flex items-center justify-between px-3.5 py-2.5 text-xs text-dim hover:text-ink ${ui ? "border-t border-line" : ""}`} onClick={blurAfter(onToggle)}>
+        <span>
+          Burst mode <span className="kbd ml-1">B</span>
+        </span>
+        <span className={`h-2.5 w-2.5 rounded-[2px] border ${ui ? "border-ink bg-ink" : "border-white/30"}`} />
+      </button>
+    </div>
+  );
+}
+
 // ---------------- finesse panel ----------------
 function FinessePanel({
   ui,
-  x,
-  w,
-  bottom,
   onToggle,
 }: {
   ui: { miss: FinesseMiss | null; resets: number; clean: number } | null;
-  x: number;
-  w: number;
-  bottom: number;
   onToggle: () => void;
 }) {
   const m = ui?.miss ?? null;
@@ -1587,7 +1757,7 @@ function FinessePanel({
     </>
   );
   return (
-    <div className="panel absolute flex flex-col" style={{ left: x, bottom, width: w }}>
+    <div className="panel flex flex-col">
       {ui && (
         <div className={`px-3.5 py-3 ${m ? "bg-rose-500/[0.08]" : ""}`}>
           <div className="flex items-baseline justify-between">
@@ -1973,6 +2143,15 @@ function Results({
   ];
   if (r.finesseResets !== null) stats.push(["Finesse resets", String(r.finesseResets)]);
   if (r.timerResets) stats.push([`Timeouts · ${r.timerResets.pace.toFixed(2)} PPS`, String(r.timerResets.count)]);
+  if (r.bursts) {
+    stats.push(
+      ["Bursts", String(r.bursts.count)],
+      ["Best burst", `${(r.bursts.bestMs / 1000).toFixed(3)}s`],
+      ["Avg burst", `${(r.bursts.avgMs / 1000).toFixed(3)}s`],
+      ["Burst PPS", r.bursts.pps.toFixed(2)],
+      ["Burst redos", String(r.bursts.redos)]
+    );
+  }
   return (
     <div
       className={mobile ? "anim-fade absolute inset-0 z-20 flex items-center justify-center overflow-y-auto bg-black/50 p-4" : "absolute"}

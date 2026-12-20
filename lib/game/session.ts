@@ -49,7 +49,36 @@ export type SessionEvent =
   | { t: "undo" }
   | { t: "timeout"; index: number }
   | { t: "start" }
+  | { t: "burst"; frames: number; pieces: number }
   | { t: "end" };
+
+export interface BurstRun {
+  /** Engine frames the burst took. */
+  frames: number;
+  /** Pieces placed during it. */
+  pieces: number;
+}
+
+/**
+ * Burst mode: the game waits, frozen, until a burst is started. A burst covers the active piece
+ * and the visible queue, and ends (freezing the game again) once all of them are placed or held.
+ */
+export interface BurstState {
+  waiting: boolean;
+  /** Burst ends when this many pieces have been dealt (placed + held + active). */
+  endDealt: number;
+  /** Engine time (frames) when the current / last burst started. */
+  startTime: number;
+  /** Pieces placed when it started. */
+  startPieces: number;
+  /** Game state at the start of the current / last burst, for redoing it. */
+  snap: EngineState | null;
+  undoLen: number;
+  /** The burst `snap` belongs to has finished (its run is the last entry of `runs`). */
+  snapDone: boolean;
+  runs: BurstRun[];
+  redos: number;
+}
 
 export class LiveSession {
   engine: Engine;
@@ -84,6 +113,9 @@ export class LiveSession {
   /** Engine time (frames) when the current piece's clock started. */
   pieceClock = 0;
   private clockCount = 0;
+  burst: BurstState | null = null;
+  /** Burst mode was on at some point (no personal best). */
+  burstUsed = false;
 
   constructor(opts: GameOptions, o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; countdown: boolean }) {
     this.opts = structuredCloneOpts(opts);
@@ -147,6 +179,10 @@ export class LiveSession {
     this.phase = "playing";
     this.startPerf = now;
     this.events.push({ t: "start" });
+    if (this.burst) {
+      this.burst.waiting = true;
+      return;
+    }
     // keys held through the countdown are "hoisted" (DAS pre-charged)
     for (const k of ["moveLeft", "moveRight", "softDrop"] as GameKey[]) {
       if (this.held.has(k)) this.apply("keydown", k, 0, true);
@@ -164,7 +200,7 @@ export class LiveSession {
 
   pause(now: number) {
     if (this.paused || this.phase === "ended") return;
-    if (this.phase === "playing") {
+    if (this.phase === "playing" && !this.burst?.waiting) {
       this.engine.advanceTo(this.frames(now));
       this.releaseAll(now);
       this.afterStep();
@@ -190,7 +226,7 @@ export class LiveSession {
   }
 
   tick(now: number) {
-    if (this.paused) return;
+    if (this.paused || this.burst?.waiting) return;
     if (this.phase === "countdown") {
       if (now - this.countdownStart >= this.countdownMs) this.begin(this.countdownStart + this.countdownMs);
       return;
@@ -248,7 +284,7 @@ export class LiveSession {
   keyDown(key: GameKey, now: number) {
     if (this.paused || this.held.has(key)) return;
     this.held.add(key);
-    if (this.phase !== "playing") return;
+    if (this.phase !== "playing" || this.burst?.waiting) return;
     this.apply("keydown", key, this.frames(now));
     this.afterStep();
   }
@@ -256,7 +292,7 @@ export class LiveSession {
   keyUp(key: GameKey, now: number) {
     if (!this.held.has(key)) return;
     this.held.delete(key);
-    if (this.phase !== "playing") return;
+    if (this.phase !== "playing" || this.burst?.waiting) return;
     this.apply("keyup", key, this.frames(now));
     this.afterStep();
   }
@@ -274,6 +310,7 @@ export class LiveSession {
       this.clockCount = e.placements.length;
       this.pieceClock = e.time;
     }
+    this.checkBurst();
     if (e.s.over && this.phase === "playing") {
       this.phase = "ended";
       this.events.push({ t: "end" });
@@ -403,6 +440,7 @@ export class LiveSession {
     this.finesseMiss = null;
     this.dirty = true;
     this.undos++;
+    if (this.burst?.waiting) this.burst.snap = null;
     this.events.push({ t: "undo" });
     return true;
   }
@@ -415,6 +453,113 @@ export class LiveSession {
     this.engine.placements.push(...r.removed);
     this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
     this.finesseChecked = this.engine.placements.length;
+    if (this.burst?.waiting) this.burst.snap = null;
+    this.events.push({ t: "undo" });
+    return true;
+  }
+
+  // ---------- burst mode ----------
+  /** Pieces taken from the queue so far: placed, in hold, or active. */
+  private dealt(): number {
+    const s = this.engine.s;
+    return s.stats.pieces + (s.hold ? 1 : 0) + (s.piece ? 1 : 0);
+  }
+
+  setBurst(on: boolean, now: number) {
+    if (on === !!this.burst) return;
+    if (!on) {
+      const wasWaiting = this.burst!.waiting;
+      this.burst = null;
+      if (wasWaiting && this.phase === "playing") this.go(now);
+      return;
+    }
+    this.burstUsed = true;
+    this.burst = { waiting: false, endDealt: 0, startTime: 0, startPieces: 0, snap: null, undoLen: 0, snapDone: false, runs: [], redos: 0 };
+    if (this.phase === "countdown") return; // begin() starts it waiting
+    if (this.phase === "playing" && !this.paused) this.engine.advanceTo(this.frames(now));
+    this.freeze();
+  }
+
+  /** Stops the game where it is until the next burst starts. Keys stay physically held. */
+  private freeze() {
+    const b = this.burst!;
+    if (this.phase === "playing" && !b.waiting) {
+      for (const k of this.held) this.apply("keyup", k, this.engine.time);
+    }
+    b.waiting = true;
+  }
+
+  /** Resumes play from the frozen engine time, keeping DAS / soft drop for keys held while waiting. */
+  private go(now: number) {
+    // while paused, resume() adds the paused span to startPerf
+    this.startPerf = (this.paused ? this.pauseAt : now) - this.engine.time * FRAME_MS;
+    for (const k of ["moveLeft", "moveRight", "softDrop"] as GameKey[]) {
+      if (this.held.has(k)) this.apply("keydown", k, this.engine.time, true);
+    }
+  }
+
+  /** Starts the next burst. */
+  startBurst(now: number): boolean {
+    const b = this.burst;
+    if (!b || !b.waiting || this.paused || this.phase !== "playing") return false;
+    b.snap = this.engine.snapshot();
+    b.undoLen = this.undoStack.length;
+    b.snapDone = false;
+    b.startTime = this.engine.time;
+    b.startPieces = this.engine.s.stats.pieces;
+    b.endDealt = this.dealt() + this.opts.nextCount;
+    b.waiting = false;
+    this.go(now);
+    this.afterStep();
+    return true;
+  }
+
+  private checkBurst() {
+    const b = this.burst;
+    const e = this.engine;
+    if (!b || b.waiting || this.phase !== "playing") return;
+    // the game can also end mid-burst (40 lines reached, top out): that burst counts as run too
+    const over = !!e.s.over;
+    if (!over && this.dealt() <= b.endDealt) return;
+    const run = { frames: (over ? e.s.overTime : e.time) - b.startTime, pieces: e.s.stats.pieces - b.startPieces };
+    b.runs.push(run);
+    b.snapDone = true;
+    if (over) b.waiting = true;
+    else this.freeze();
+    this.events.push({ t: "burst", ...run });
+  }
+
+  /** Time actually played in kept bursts (frames): redone attempts and the waits don't count. */
+  get burstFrames(): number {
+    const b = this.burst;
+    if (!b) return 0;
+    const kept = b.runs.reduce((a, r) => a + r.frames, 0);
+    return kept + (b.waiting ? 0 : this.engine.time - b.startTime);
+  }
+
+  /** Whether redoBurst() would do anything. */
+  get canRedoBurst(): boolean {
+    const b = this.burst;
+    return !!b?.snap && (!b.waiting || b.snapDone);
+  }
+
+  /** Back to the start of the burst in progress, or of the last finished one (dropping its time). */
+  redoBurst(): boolean {
+    const b = this.burst;
+    if (!b || !this.canRedoBurst || this.paused) return false;
+    if (b.snapDone) b.runs.pop();
+    if (!b.waiting) for (const k of this.held) this.apply("keyup", k, this.engine.time);
+    b.waiting = true;
+    b.snapDone = false;
+    this.restore(b.snap!);
+    this.undoStack.length = b.undoLen;
+    this.redoStack.length = 0;
+    this.judgedLocal = Math.min(this.judgedLocal, this.engine.placements.length);
+    this.finesseChecked = Math.min(this.finesseChecked, this.engine.placements.length);
+    this.finesseMiss = null;
+    if (this.coach) this.coach.hintVisible = false;
+    this.dirty = true;
+    b.redos++;
     this.events.push({ t: "undo" });
     return true;
   }
@@ -439,7 +584,7 @@ export class LiveSession {
 
   autoPlace(): boolean {
     const exp = this.expectedNow();
-    if (!exp || this.phase !== "playing" || !this.coach) return false;
+    if (!exp || this.phase !== "playing" || !this.coach || this.burst?.waiting) return false;
     this.coach.hinted.add(this.globalPiece);
     this.dirty = true;
     const ok = this.engine.forcePlace(exp.type, exp.x, exp.y, exp.rot, exp.spin !== "none");
