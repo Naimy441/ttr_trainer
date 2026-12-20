@@ -49,15 +49,8 @@ export type SessionEvent =
   | { t: "undo" }
   | { t: "timeout"; index: number }
   | { t: "start" }
-  | { t: "burst"; frames: number; pieces: number }
+  | { t: "burst" }
   | { t: "end" };
-
-export interface BurstRun {
-  /** Engine frames the burst took. */
-  frames: number;
-  /** Pieces placed during it. */
-  pieces: number;
-}
 
 /**
  * Burst mode: the game waits, frozen, until a burst is started. A burst covers the active piece
@@ -69,15 +62,13 @@ export interface BurstState {
   endDealt: number;
   /** Engine time (frames) when the current / last burst started. */
   startTime: number;
-  /** Pieces placed when it started. */
-  startPieces: number;
   /** Game state at the start of the current / last burst, for redoing it. */
   snap: EngineState | null;
   undoLen: number;
-  /** The burst `snap` belongs to has finished (its run is the last entry of `runs`). */
+  /** The burst `snap` belongs to has finished (its time is the last entry of `runs`). */
   snapDone: boolean;
-  runs: BurstRun[];
-  redos: number;
+  /** Frames each kept burst took. */
+  runs: number[];
 }
 
 export class LiveSession {
@@ -474,7 +465,7 @@ export class LiveSession {
       return;
     }
     this.burstUsed = true;
-    this.burst = { waiting: false, endDealt: 0, startTime: 0, startPieces: 0, snap: null, undoLen: 0, snapDone: false, runs: [], redos: 0 };
+    this.burst = { waiting: false, endDealt: 0, startTime: 0, snap: null, undoLen: 0, snapDone: false, runs: [] };
     if (this.phase === "countdown") return; // begin() starts it waiting
     if (this.phase === "playing" && !this.paused) this.engine.advanceTo(this.frames(now));
     this.freeze();
@@ -506,7 +497,6 @@ export class LiveSession {
     b.undoLen = this.undoStack.length;
     b.snapDone = false;
     b.startTime = this.engine.time;
-    b.startPieces = this.engine.s.stats.pieces;
     b.endDealt = this.dealt() + this.opts.nextCount;
     b.waiting = false;
     this.go(now);
@@ -521,19 +511,18 @@ export class LiveSession {
     // the game can also end mid-burst (40 lines reached, top out): that burst counts as run too
     const over = !!e.s.over;
     if (!over && this.dealt() <= b.endDealt) return;
-    const run = { frames: (over ? e.s.overTime : e.time) - b.startTime, pieces: e.s.stats.pieces - b.startPieces };
-    b.runs.push(run);
+    b.runs.push((over ? e.s.overTime : e.time) - b.startTime);
     b.snapDone = true;
     if (over) b.waiting = true;
     else this.freeze();
-    this.events.push({ t: "burst", ...run });
+    this.events.push({ t: "burst" });
   }
 
   /** Time actually played in kept bursts (frames): redone attempts and the waits don't count. */
   get burstFrames(): number {
     const b = this.burst;
     if (!b) return 0;
-    const kept = b.runs.reduce((a, r) => a + r.frames, 0);
+    const kept = b.runs.reduce((a, f) => a + f, 0);
     return kept + (b.waiting ? 0 : this.engine.time - b.startTime);
   }
 
@@ -559,7 +548,6 @@ export class LiveSession {
     this.finesseMiss = null;
     if (this.coach) this.coach.hintVisible = false;
     this.dirty = true;
-    b.redos++;
     this.events.push({ t: "undo" });
     return true;
   }
