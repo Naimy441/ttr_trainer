@@ -802,14 +802,16 @@ export default function GameScreen({
         }
       }
       const cd = s?.countdownInfo(now) ?? null;
+      const inCountdown = !!s && s.phase === "countdown";
       view = {
         board: es.board,
-        // while reviewing, the piece hovering at spawn only gets in the way of the annotations
-        piece: (s && s.phase === "countdown") || reviewOverlay ? null : es.piece,
+        // while reviewing, the piece hovering at spawn only gets in the way of the annotations;
+        // during the countdown it waits at the front of the next queue until GO
+        piece: inCountdown || reviewOverlay ? null : es.piece,
         ghostY: engine.ghostY(),
         hold: es.hold,
         holdLocked: es.holdLocked,
-        next: es.queue.slice(0, engine.opts.nextCount),
+        next: (inCountdown && es.piece ? [es.piece.type, ...es.queue] : es.queue).slice(0, engine.opts.nextCount),
         lockProgress: grounded ? Math.min(1, es.lockTimer / engine.opts.lockDelay) : 0,
         hint,
         hintStrong,
