@@ -11,6 +11,7 @@ npm run dev   # → http://localhost:3000
 - **Watch**: replay viewer with scrubbing, speed control, piece stepping (← →), a live input display, per-piece keys and finesse, and an optional "where it lands" ghost (`H`).
 - **Coach**: the same pieces as the replay. If you place a piece anywhere other than where the pro did, it is rewound. `H` reveals the pro's spot plus the fastest key sequence, `K` places the piece for you, and `G` toggles training wheels (always show the spot). You can start from any piece (`P` in Watch, or the slider on the replay page).
 - **Play the same seed**: race the pro's splits with a live ± pace readout.
+- **Pattern drills** (`4` on the home screen): short situations cut from the pro games in your Replays. Pick a stacking style (the well column, e.g. 6-3) and a length (3, 5 or 8 pieces). Each situation gives you the pro's board, hold and queue; place the next pieces where they did (a miss rewinds the piece, `H` / `K` / `G` work as in Coach). Then the next situation loads. A situation is only used when the pro kept that well for all of it and made no new holes. Ones you miss or need a hint on come back 4 situations later (up to twice). `Enter` skips the pause between situations. Drills aren't saved as games.
 
 ## Game review (Claude)
 - **Review with Claude** from the results screen (`V`), a game row's *Review* button, the replay page (`R`), or inside Watch (`R`).

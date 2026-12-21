@@ -16,6 +16,8 @@ export interface LoadedReplay {
 export interface CoachState {
   expected: Placement[];
   startPiece: number;
+  /** pieces from here on are not judged (drills stop after a few pieces) */
+  endPiece: number;
   misses: Map<number, number>; // global piece index -> misses
   hinted: Set<number>;
   hintVisible: boolean;
@@ -108,7 +110,10 @@ export class LiveSession {
   /** Burst mode was on at some point (no personal best). */
   burstUsed = false;
 
-  constructor(opts: GameOptions, o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; countdown: boolean }) {
+  constructor(
+    opts: GameOptions,
+    o: { source?: LoadedReplay | null; coach?: boolean; startPiece?: number; endPiece?: number; countdown: boolean }
+  ) {
     this.opts = structuredCloneOpts(opts);
     this.source = o.source ?? null;
     this.engine = new Engine(this.opts);
@@ -139,9 +144,12 @@ export class LiveSession {
       }
     }
     if (o.coach && this.source) {
+      const placements = this.source.analysis.placements;
+      const end = Math.min(placements.length, o.endPiece ?? placements.length);
       this.coach = {
-        expected: this.source.analysis.placements,
+        expected: placements.slice(0, end),
         startPiece: k0,
+        endPiece: end,
         misses: new Map(),
         hinted: new Set(),
         hintVisible: false,
