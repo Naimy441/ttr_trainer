@@ -280,12 +280,12 @@ function moveReward(lines: number, spin: SpinKind, soft: boolean, inputs: number
 }
 
 // ---------------------------------------------------------------- style
-export function styleLabel(w: number): string {
+function styleLabel(w: number): string {
   if (w < 0) return "no fixed well";
   return `${w}-${BOARD_W - 1 - w}`;
 }
 
-export function detectStyle(boards: Uint8Array[], placements: Placement[]): { style: StyleInfo; perPiece: number[] } {
+function detectStyle(boards: Uint8Array[], placements: Placement[]): { style: StyleInfo; perPiece: number[] } {
   const raw = boards.map(wellOf);
   // vertical I clears are the strongest evidence of where the well is
   const iWell: number[] = placements.map((p) => {

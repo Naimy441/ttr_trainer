@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Background from "./Background";
 import GameScreen, { GameConfig } from "./GameScreen";
 import SettingsModal from "./SettingsModal";
-import DrillSetup from "./DrillSetup";
 import { DownloadIcon, Logo, MiniPiece } from "./ui";
 import { sfx } from "@/lib/audio/sfx";
 import { ModeId } from "@/lib/engine/engine";
@@ -15,7 +14,7 @@ import { LOCAL_FEATURES } from "@/lib/features";
 import { BG_THEMES, BgTheme, DEFAULT_SETTINGS, PB, Settings, loadPBs, loadSettings, saveSettings } from "@/lib/settings";
 import { StoreKind, StoredItem, deleteReplay, downloadText, fmtTime, listReplays, readReplay, saveReplay } from "@/lib/storage";
 
-type Screen = { s: "home" } | { s: "detail"; rep: LoadedReplay } | { s: "drills" } | { s: "game"; config: GameConfig };
+type Screen = { s: "home" } | { s: "detail"; rep: LoadedReplay } | { s: "game"; config: GameConfig };
 
 interface Toast {
   id: number;
@@ -43,8 +42,6 @@ export default function App() {
   const [sel, setSel] = useState(-1);
   const [cycle, setCycle] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
-  // analysed library replays for drills, kept while the app is open
-  const [drillCache] = useState(() => new Map<string, LoadedReplay | null>());
   // true while the highlighted row came from mouse hover (cleared when the mouse leaves the list)
   const selByMouse = useRef(false);
 
@@ -223,11 +220,7 @@ export default function App() {
   }, []);
 
   const exitGame = useCallback(() => {
-    setScreen((s) => {
-      if (s.s !== "game") return { s: "home" };
-      if (s.config.kind === "drill") return { s: "drills" };
-      return s.config.source ? { s: "detail", rep: s.config.source } : { s: "home" };
-    });
+    setScreen((s) => (s.s === "game" && s.config.source ? { s: "detail", rep: s.config.source } : { s: "home" }));
   }, []);
 
   const onWatchSaved = useCallback(
@@ -267,7 +260,6 @@ export default function App() {
         if (e.code === "Digit1" || e.code === "Enter") play({ kind: "play", mode: "40l" });
         else if (e.code === "Digit2") play({ kind: "play", mode: "blitz" });
         else if (e.code === "Digit3") play({ kind: "play", mode: "zen" });
-        else if (e.code === "Digit4") setScreen({ s: "drills" });
         else if (e.code === "ArrowLeft" || e.code === "KeyA") {
           if (tab !== "library") setSel(-1);
           setTab("library");
@@ -344,7 +336,6 @@ export default function App() {
               <Home
                 pbs={pbs}
                 onPlay={(m) => play({ kind: "play", mode: m })}
-                onDrills={() => setScreen({ s: "drills" })}
                 tab={tab}
                 setTab={setTab}
                 lists={lists}
@@ -373,15 +364,6 @@ export default function App() {
                 }}
                 onDownload={async (kind, it) => downloadText(it.id, await readReplay(kind, it.id))}
                 onImport={() => fileRef.current?.click()}
-              />
-            )}
-            {screen.s === "drills" && (
-              <DrillSetup
-                items={lists.library}
-                cache={drillCache}
-                onBack={() => setScreen({ s: "home" })}
-                onImport={() => fileRef.current?.click()}
-                onStart={(run) => play({ kind: "drill", run })}
               />
             )}
             {screen.s === "detail" && (
@@ -423,7 +405,6 @@ const MODES: { id: ModeId; title: string; key: string }[] = [
 function Home(props: {
   pbs: Record<string, PB>;
   onPlay: (m: ModeId) => void;
-  onDrills: () => void;
   tab: StoreKind;
   setTab: (t: StoreKind) => void;
   lists: Record<StoreKind, StoredItem[]>;
@@ -461,16 +442,6 @@ function Home(props: {
               </button>
             );
           })}
-        </div>
-        <div className="label mb-3 mt-6">Train</div>
-        <div className="panel">
-          <button onClick={props.onDrills} className="group flex w-full items-center justify-between px-4 py-4 text-left transition-colors hover:bg-white/[0.06]">
-            <div>
-              <div className="font-display text-xl font-semibold uppercase tracking-wider">Pattern drills</div>
-              <div className="mt-0.5 text-xs text-dim">Play the pro&apos;s next pieces</div>
-            </div>
-            <span className="kbd opacity-50 group-hover:opacity-100">4</span>
-          </button>
         </div>
       </section>
 

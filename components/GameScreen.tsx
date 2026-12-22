@@ -20,13 +20,11 @@ import { loadReview, runReview } from "@/lib/review/client";
 import { LOCAL_FEATURES } from "@/lib/features";
 import { Candidate, GameReview, RATING_META } from "@/lib/review/types";
 import { PlanStep, planAfter } from "@/lib/review/analyze";
-import { DrillRun, DrillStats, wellLabel } from "@/lib/drill/drill";
 
 export type GameConfig =
   | { kind: "play"; mode: ModeId; source?: LoadedReplay | null }
   | { kind: "coach"; source: LoadedReplay; startPiece: number }
-  | { kind: "watch"; source: LoadedReplay; startPiece?: number; review?: boolean }
-  | { kind: "drill"; run: DrillRun };
+  | { kind: "watch"; source: LoadedReplay; startPiece?: number; review?: boolean };
 
 interface Props {
   config: GameConfig;
@@ -97,18 +95,6 @@ interface CoachUi {
   /** pieces this coach run covers (from the start piece to the end of the replay) */
   runPieces: number;
   timeouts: number;
-  startPiece: number;
-}
-
-interface DrillUi {
-  number: number;
-  well: string;
-  len: number;
-  pro: string;
-  stats: DrillStats;
-  last: DrillRun["last"];
-  /** the situation is finished and the next one is about to start */
-  done: boolean;
 }
 
 interface WatchUi {
@@ -166,15 +152,9 @@ class WatchCtl {
   }
 }
 
-function configSource(config: GameConfig): LoadedReplay | null {
-  if (config.kind === "play") return config.source ?? null;
-  if (config.kind === "drill") return config.run.current.src;
-  return config.source;
-}
-
 function makeOpts(config: GameConfig, settings: Settings): GameOptions {
   if (config.kind === "play" && !config.source) return modeOptions(config.mode, randomSeed(), settings.handling);
-  const src = configSource(config)!;
+  const src = config.source!;
   const o = structuredCloneOpts(src.rep.opts);
   o.handling = { ...settings.handling };
   return o;
@@ -229,10 +209,6 @@ export default function GameScreen({
   const keysRef = useRef<Record<string, HTMLDivElement | null>>({});
   const [result, setResult] = useState<ResultData | null>(null);
   const [coachUi, setCoachUi] = useState<CoachUi | null>(null);
-  const [drillUi, setDrillUi] = useState<DrillUi | null>(null);
-  const drillRunRef = useRef<DrillRun | null>(config.kind === "drill" ? config.run : null);
-  const drillDoneRef = useRef(false);
-  const drillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [finesseUi, setFinesseUi] = useState<{ miss: FinesseMiss | null; resets: number; clean: number } | null>(null);
   const [watchUi, setWatchUi] = useState<WatchUi | null>(null);
   const [burstUi, setBurstUi] = useState<BurstUi | null>(null);
@@ -262,8 +238,7 @@ export default function GameScreen({
   }, [review, reviewOpen, showBetter, showPlan]);
 
   const isWatch = config.kind === "watch";
-  const isDrill = config.kind === "drill";
-  const src = configSource(config);
+  const src = config.kind === "play" ? config.source ?? null : config.source;
   const mode: ModeId = config.kind === "play" && !config.source ? config.mode : src!.rep.mode;
   const reviewWide = isWatch && reviewOpen;
 
@@ -356,59 +331,8 @@ export default function GameScreen({
       done: !exp,
       runPieces: c.expected.length - c.startPiece,
       timeouts: s.timeouts,
-      startPiece: c.startPiece,
     });
   }, []);
-
-  // ---------- drills ----------
-  const syncDrill = useCallback(() => {
-    const run = drillRunRef.current;
-    if (!run) return;
-    const cur = run.current;
-    setDrillUi({
-      number: run.number,
-      well: wellLabel(run.well),
-      len: cur.len,
-      pro: cur.src.rep.meta.username,
-      stats: { ...run.stats },
-      last: run.last,
-      done: drillDoneRef.current,
-    });
-  }, []);
-
-  const nextDrill = useCallback(() => {
-    const run = drillRunRef.current;
-    if (!run || !drillDoneRef.current) return;
-    if (drillTimer.current) clearTimeout(drillTimer.current);
-    drillTimer.current = null;
-    run.next();
-    setRunId((x) => x + 1);
-  }, []);
-
-  /** The situation's last piece is down: score it, then move on to the next one. */
-  const completeDrill = useCallback(
-    (s: LiveSession) => {
-      const run = drillRunRef.current;
-      const c = s.coach;
-      if (!run || !c || drillDoneRef.current) return;
-      drillDoneRef.current = true;
-      s.pause(performance.now());
-      let misses = 0;
-      for (const [k, n] of c.misses) if (k >= c.startPiece && k < c.endPiece) misses += n;
-      const hinted = [...c.hinted].filter((k) => k >= c.startPiece && k < c.endPiece).length;
-      run.record({ misses, hinted, firstTry: c.firstTry, judged: c.judged });
-      if (run.last?.clean) sfx.finish();
-      syncDrill();
-      drillTimer.current = setTimeout(nextDrill, run.last?.clean ? 650 : 1800);
-    },
-    [syncDrill, nextDrill]
-  );
-  useEffect(
-    () => () => {
-      if (drillTimer.current) clearTimeout(drillTimer.current);
-    },
-    []
-  );
 
   const syncWatch = useCallback(() => {
     const w = watchRef.current;
@@ -614,34 +538,23 @@ export default function GameScreen({
       syncWatch();
     } else {
       const opts = makeOpts(config, st);
-      if (config.kind === "drill") {
-        // a situation: the pro's board, hold and queue, judged for the next few pieces; never saved as a game
-        const item = config.run.current;
-        if (drillTimer.current) clearTimeout(drillTimer.current);
-        drillTimer.current = null;
-        drillDoneRef.current = false;
-        sessRef.current = new LiveSession(opts, { source: item.src, coach: true, startPiece: item.start, endPiece: item.start + item.len, countdown: false });
-        sessRef.current.saved = true;
-        syncDrill();
-      } else {
-        sessRef.current = new LiveSession(opts, {
-          source: src,
-          coach: config.kind === "coach",
-          startPiece: config.kind === "coach" ? config.startPiece : 0,
-          // burst mode starts frozen, waiting for the first burst
-          countdown: st.countdown && !st.burstMode,
-        });
-        sessRef.current.setBurst(st.burstMode, performance.now());
-      }
+      sessRef.current = new LiveSession(opts, {
+        source: src,
+        coach: config.kind === "coach",
+        startPiece: config.kind === "coach" ? config.startPiece : 0,
+        // burst mode starts frozen, waiting for the first burst
+        countdown: st.countdown && !st.burstMode,
+      });
+      sessRef.current.setBurst(st.burstMode, performance.now());
       sessRef.current.finesse = st.finesseMode;
       sessRef.current.pace = st.coachPace;
       watchRef.current = null;
       syncCoach();
       setFinesseUi(st.finesseMode ? { miss: null, resets: 0, clean: 0 } : null);
-      // once per game (dev StrictMode runs effects twice); a drill counts as one game
+      // once per game (dev StrictMode runs effects twice)
       const startKey = { config, runId };
       const prev = lastStartRef.current;
-      if (!prev || prev.config !== config || (prev.runId !== runId && config.kind !== "drill")) onGameStart();
+      if (!prev || prev.config !== config || prev.runId !== runId) onGameStart();
       lastStartRef.current = startKey;
     }
     const sessAtStart = sessRef.current;
@@ -663,7 +576,7 @@ export default function GameScreen({
   // burst mode can be switched mid-game (B)
   useEffect(() => {
     const s = sessRef.current;
-    if (!s || drillRunRef.current) return;
+    if (!s) return;
     s.setBurst(settings.burstMode, performance.now());
     syncCoach();
   }, [settings.burstMode, syncCoach]);
@@ -825,8 +738,7 @@ export default function GameScreen({
           } else if (ev.t === "burst") {
             coachChanged = true;
           } else if (ev.t === "end") {
-            if (drillRunRef.current) completeDrill(s);
-            else void finish(s);
+            void finish(s);
           }
         }
         s.events.length = 0;
@@ -840,7 +752,6 @@ export default function GameScreen({
           lastPieceSeen = s.globalPiece;
           syncCoach();
         }
-        if (drillRunRef.current && s.coach && s.globalPiece >= s.coach.endPiece) completeDrill(s);
       }
 
       // view
@@ -917,7 +828,7 @@ export default function GameScreen({
         board: es.board,
         // while reviewing, the piece hovering at spawn only gets in the way of the annotations;
         // during the countdown it waits at the front of the next queue until GO
-        piece: inCountdown || reviewOverlay || drillDoneRef.current ? null : es.piece,
+        piece: inCountdown || reviewOverlay ? null : es.piece,
         ghostY: engine.ghostY(),
         hold: es.hold,
         holdLocked: es.holdLocked,
@@ -928,7 +839,7 @@ export default function GameScreen({
         dim: es.over ? 1 : 0,
         countdown: cd ? { text: cd.text, p: cd.p } : null,
         showGhost: true,
-        finishRows: engine.opts.mode === "40l" && !drillRunRef.current ? engine.opts.objectiveLines - es.stats.lines : null,
+        finishRows: engine.opts.mode === "40l" ? engine.opts.objectiveLines - es.stats.lines : null,
         review: reviewOverlay,
       };
       r.draw(view, now / 1000, dt);
@@ -944,19 +855,7 @@ export default function GameScreen({
 
       // HUD (burst mode times only the kept bursts; Blitz keeps the engine clock that ends the game)
       const t = s?.burst && engine.opts.mode !== "blitz" ? s.burstFrames : es.over ? es.overTime : es.time;
-      // a drill starts mid-game: count only what was played in this situation
-      const base = drillRunRef.current && s ? s.undoStack[0]?.stats : null;
-      const stt = base
-        ? {
-            ...es.stats,
-            pieces: es.stats.pieces - base.pieces,
-            lines: es.stats.lines - base.lines,
-            score: es.stats.score - base.score,
-            inputs: es.stats.inputs - base.inputs,
-            perfectPieces: es.stats.perfectPieces - base.perfectPieces,
-            finesseFaults: es.stats.finesseFaults - base.finesseFaults,
-          }
-        : es.stats;
+      const stt = es.stats;
       const secs = (t * MS) / 1000;
       const md = engine.opts.mode;
       if (md === "blitz") {
@@ -972,7 +871,7 @@ export default function GameScreen({
         setText("timems", b);
         setText("score", stt.score.toLocaleString());
       }
-      setText("lines", md === "40l" && !base ? `${Math.min(40, stt.lines)}/40` : String(stt.lines));
+      setText("lines", md === "40l" ? `${Math.min(40, stt.lines)}/40` : String(stt.lines));
       setText("pieces", String(stt.pieces));
       setText("pps", secs > 0.05 ? (stt.pieces / secs).toFixed(2) : "0.00");
       // Watch: read input stats from the analysed placements (a synthesized replay's live engine only sees clean inputs)
@@ -1024,7 +923,7 @@ export default function GameScreen({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [finish, syncCoach, syncWatch, completeDrill]);
+  }, [finish, syncCoach, syncWatch]);
 
   // ---------- keyboard ----------
   useEffect(() => {
@@ -1101,14 +1000,6 @@ export default function GameScreen({
         return;
       }
       if (!s) return;
-      if (drillDoneRef.current) {
-        // between situations: Enter skips the wait, everything else waits for the next board
-        if ((e.code === "Enter" || e.code === "NumpadEnter") && !e.repeat) {
-          e.preventDefault();
-          nextDrill();
-        }
-        return;
-      }
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ") {
         e.preventDefault();
         if (e.shiftKey) s.redo();
@@ -1143,7 +1034,7 @@ export default function GameScreen({
           setSettings({ ...settingsRef.current, coachGhost: !settingsRef.current.coachGhost });
         } else if (e.code === "KeyF" && !e.repeat) {
           setSettings({ ...settingsRef.current, finesseMode: !settingsRef.current.finesseMode });
-        } else if (e.code === "KeyB" && !e.repeat && !drillRunRef.current) {
+        } else if (e.code === "KeyB" && !e.repeat) {
           setSettings({ ...settingsRef.current, burstMode: !settingsRef.current.burstMode });
         } else if ((e.code === "Enter" || e.code === "NumpadEnter") && !e.repeat && s.burst) {
           e.preventDefault();
@@ -1206,7 +1097,7 @@ export default function GameScreen({
       window.removeEventListener("blur", blur);
       document.removeEventListener("visibilitychange", vis);
     };
-  }, [onExit, onNavigate, restart, setSettings, syncCoach, syncWatch, nextDrill]);
+  }, [onExit, onNavigate, restart, setSettings, syncCoach, syncWatch]);
 
   // ---------- HUD rows ----------
   const rows = useMemo(() => {
@@ -1291,9 +1182,7 @@ export default function GameScreen({
 
   // ================= mobile =================
   if (mobile) {
-    const modeLabel = isDrill
-      ? `Drill · ${drillUi?.well ?? ""}`
-      : `${mode === "40l" ? "40L" : mode}${config.kind === "coach" ? " · Coach" : isWatch ? " · Replay" : src ? " · Seed" : ""}`;
+    const modeLabel = `${mode === "40l" ? "40L" : mode}${config.kind === "coach" ? " · Coach" : isWatch ? " · Replay" : src ? " · Seed" : ""}`;
     const fm = finesseUi?.miss ?? null;
     return (
       <div
@@ -1345,7 +1234,7 @@ export default function GameScreen({
               <span>
                 <span className="text-ink" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pps"] = el)}>0.00</span> pps
               </span>
-              {src && !isWatch && !isDrill && <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pace"] = el)}>—</span>}
+              {src && !isWatch && <span ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pace"] = el)}>—</span>}
             </div>
           </div>
           <MobilePieceBox label="Next" type={queue.next[0] ?? null} />
@@ -1382,30 +1271,14 @@ export default function GameScreen({
         </div>
 
         {/* mode strip */}
-        {(config.kind === "coach" || isDrill) && coachUi && (
+        {config.kind === "coach" && coachUi && (
           <div className="mx-2 mt-2 flex shrink-0 items-center gap-2">
             <div className="panel num flex flex-1 items-center justify-between gap-2 px-3 py-2 text-xs">
               <span className="text-dim">
-                {isDrill && drillUi
-                  ? `#${drillUi.number} · ${Math.min(coachUi.piece - coachUi.startPiece + 1, drillUi.len)}/${drillUi.len}`
-                  : `${Math.min(coachUi.piece + 1, coachUi.total)}/${coachUi.total}`}
+                {Math.min(coachUi.piece + 1, coachUi.total)}/{coachUi.total}
               </span>
-              <span
-                className={
-                  drillUi?.done ? (drillUi.last?.clean ? "text-emerald-300" : "text-rose-300") : coachUi.missesHere ? "text-rose-300" : coachUi.needsHold && coachUi.hintVisible ? "text-accent" : "text-dim"
-                }
-              >
-                {drillUi?.done
-                  ? drillOutcome(drillUi)
-                  : coachUi.done
-                    ? "free play"
-                    : coachUi.missesHere
-                      ? `missed ×${coachUi.missesHere}`
-                      : coachUi.needsHold && coachUi.hintVisible
-                        ? "hold first"
-                        : isDrill && drillUi
-                          ? `clean ${drillUi.stats.clean}/${drillUi.stats.done}`
-                          : `streak ${coachUi.streak}`}
+              <span className={coachUi.missesHere ? "text-rose-300" : coachUi.needsHold && coachUi.hintVisible ? "text-accent" : "text-dim"}>
+                {coachUi.done ? "free play" : coachUi.missesHere ? `missed ×${coachUi.missesHere}` : coachUi.needsHold && coachUi.hintVisible ? "hold first" : `streak ${coachUi.streak}`}
               </span>
               {coachUi.expType && <MiniPiece type={coachUi.expType} size={7} />}
             </div>
@@ -1427,7 +1300,7 @@ export default function GameScreen({
             )}
           </div>
         )}
-        {(config.kind === "coach" || isDrill) && coachUi && !coachUi.done && settings.coachPace > 0 && (
+        {config.kind === "coach" && coachUi && !coachUi.done && settings.coachPace > 0 && (
           <div className="mx-2 mt-1.5 flex shrink-0 items-center gap-2 text-[11px]">
             <div className="h-[3px] flex-1 bg-white/10">
               <span className="block h-full" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["paceBar"] = el)} />
@@ -1436,7 +1309,7 @@ export default function GameScreen({
             <span className={`num ${coachUi.timeouts ? "text-rose-300" : "text-dim"}`}>{coachUi.timeouts}×</span>
           </div>
         )}
-        {finesseUi && !isWatch && config.kind !== "coach" && !isDrill && (
+        {finesseUi && !isWatch && config.kind !== "coach" && (
           <div className={`panel mx-2 mt-2 flex shrink-0 items-center justify-between gap-2 px-3 py-2 text-xs ${fm ? "bg-rose-500/[0.1]" : ""}`}>
             <span className={fm ? "text-rose-300" : "text-dim"}>
               {fm ? (fm.inputs > fm.optimal ? `${fm.inputs} moves, needs ${fm.optimal}. Try again.` : "No soft drop needed. Try again.") : "Finesse: fewest moves per piece"}
@@ -1547,8 +1420,8 @@ export default function GameScreen({
           </button>
           <span className="px-2.5 py-1.5">
             <span className="label !text-[10px] !text-ink">
-              {isDrill ? "Drill" : mode === "40l" ? "40L" : mode}
-              {isDrill ? ` · ${drillUi?.well ?? ""}` : config.kind === "coach" ? " · Coach" : config.kind === "watch" ? " · Replay" : src ? " · Seed" : ""}
+              {mode === "40l" ? "40L" : mode}
+              {config.kind === "coach" ? " · Coach" : config.kind === "watch" ? " · Replay" : src ? " · Seed" : ""}
               {finesseUi && !isWatch ? " · Finesse" : ""}
               {burstUi && !isWatch ? " · Burst" : ""}
             </span>
@@ -1598,7 +1471,7 @@ export default function GameScreen({
                 </span>
               </div>
             ))}
-            {src && config.kind !== "watch" && !isDrill && (
+            {src && config.kind !== "watch" && (
               <div className="flex items-baseline justify-between gap-2">
                 <span className="label !text-[10px]">vs pro</span>
                 <span className="num text-[15px]" ref={(el: HTMLSpanElement | null) => void (hudRefs.current["pace"] = el)}>
@@ -1618,11 +1491,9 @@ export default function GameScreen({
           </div>
         </div>
 
-        {(config.kind === "coach" || isDrill) && coachUi && (
+        {config.kind === "coach" && coachUi && (
           <CoachPanel
             ui={coachUi}
-            drill={drillUi}
-            onNextDrill={nextDrill}
             settings={settings}
             x={sideX}
             w={sideW}
@@ -1648,9 +1519,7 @@ export default function GameScreen({
 
         {!isWatch && (
           <div className="absolute flex flex-col gap-2" style={{ left: sideX, bottom: LH - (BY + BH), width: sideW }}>
-            {!isDrill && (
-              <ModeToggle label="Burst mode" hotkey="B" on={!!burstUi} onToggle={() => setSettings({ ...settings, burstMode: !settings.burstMode })} />
-            )}
+            <ModeToggle label="Burst mode" hotkey="B" on={!!burstUi} onToggle={() => setSettings({ ...settings, burstMode: !settings.burstMode })} />
             <FinessePanel ui={finesseUi} onToggle={() => setSettings({ ...settings, finesseMode: !settings.finesseMode })} />
           </div>
         )}
@@ -1847,18 +1716,8 @@ function FinessePanel({
 }
 
 // ---------------- coach panel ----------------
-function drillOutcome(d: DrillUi): string {
-  const l = d.last;
-  if (!l) return "";
-  if (l.clean) return "Perfect";
-  const parts = [l.misses ? `${l.misses} miss${l.misses === 1 ? "" : "es"}` : "", l.hinted ? `${l.hinted} hint${l.hinted === 1 ? "" : "s"}` : ""].filter(Boolean);
-  return parts.join(", ") + (l.repeat ? " · comes back soon" : "");
-}
-
 function CoachPanel({
   ui,
-  drill = null,
-  onNextDrill,
   settings,
   x,
   w,
@@ -1869,8 +1728,6 @@ function CoachPanel({
   bindHud,
 }: {
   ui: CoachUi;
-  drill?: DrillUi | null;
-  onNextDrill?: () => void;
   settings: Settings;
   x: number;
   w: number;
@@ -1881,77 +1738,30 @@ function CoachPanel({
   onGhost: () => void;
 }) {
   const acc = ui.judged ? Math.round((ui.firstTry / ui.judged) * 100) : null;
-  const ds = drill?.stats;
-  const dAcc = ds && ds.judged ? Math.round((ds.firstTry / ds.judged) * 100) : null;
-  const dPiece = drill ? Math.min(ui.piece - ui.startPiece, drill.len) : 0;
   return (
     <div className="panel absolute flex flex-col" style={{ left: x, top: BY, width: w }}>
-      {drill && ds ? (
-        <>
-          <div className="flex items-baseline justify-between px-3.5 pt-3">
-            <span className="label">Situation #{drill.number}</span>
-            <span className="truncate pl-2 text-xs text-dim">{drill.pro}</span>
-          </div>
-          <div className="mx-3.5 mt-2 flex gap-1">
-            {Array.from({ length: drill.len }, (_, i) => (
-              <div key={i} className={`h-[3px] flex-1 transition-colors duration-200 ${i < dPiece ? "bg-ink" : "bg-white/10"}`} />
-            ))}
-          </div>
-          <div className="grid grid-cols-3 px-3.5 py-3">
-            <div>
-              <div className="label !text-[10px]">Clean</div>
-              <div className="num text-xl">
-                {ds.clean}
-                <span className="text-xs text-dim">/{ds.done}</span>
-              </div>
-            </div>
-            <div>
-              <div className="label !text-[10px]">Streak</div>
-              <div className="num text-xl">{ds.streak}</div>
-            </div>
-            <div>
-              <div className="label !text-[10px]">Pieces</div>
-              <div className="num text-xl">{dAcc === null ? "—" : `${dAcc}%`}</div>
-            </div>
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="flex items-baseline justify-between px-3.5 pt-3">
-            <span className="label">Coach</span>
-            <span className="num text-xs text-dim">
-              {Math.min(ui.piece + 1, ui.total)}/{ui.total}
-            </span>
-          </div>
-          <div className="mx-3.5 mt-2 h-[2px] bg-white/10">
-            <div className="h-full bg-ink transition-all duration-300" style={{ width: `${(Math.min(ui.piece, ui.total) / Math.max(1, ui.total)) * 100}%` }} />
-          </div>
-          <div className="grid grid-cols-2 px-3.5 py-3">
-            <div>
-              <div className="label !text-[10px]">First try</div>
-              <div className="num text-xl">{acc === null ? "—" : `${acc}%`}</div>
-            </div>
-            <div>
-              <div className="label !text-[10px]">Streak</div>
-              <div className="num text-xl">{ui.streak}</div>
-            </div>
-          </div>
-        </>
-      )}
+      <div className="flex items-baseline justify-between px-3.5 pt-3">
+        <span className="label">Coach</span>
+        <span className="num text-xs text-dim">
+          {Math.min(ui.piece + 1, ui.total)}/{ui.total}
+        </span>
+      </div>
+      <div className="mx-3.5 mt-2 h-[2px] bg-white/10">
+        <div className="h-full bg-ink transition-all duration-300" style={{ width: `${(Math.min(ui.piece, ui.total) / Math.max(1, ui.total)) * 100}%` }} />
+      </div>
+      <div className="grid grid-cols-2 px-3.5 py-3">
+        <div>
+          <div className="label !text-[10px]">First try</div>
+          <div className="num text-xl">{acc === null ? "—" : `${acc}%`}</div>
+        </div>
+        <div>
+          <div className="label !text-[10px]">Streak</div>
+          <div className="num text-xl">{ui.streak}</div>
+        </div>
+      </div>
 
-      <div
-        className={`border-t border-line px-3.5 py-3 ${
-          drill?.done ? (drill.last?.clean ? "bg-emerald-500/[0.1]" : "bg-rose-500/[0.08]") : ui.missesHere ? "bg-rose-500/[0.08]" : ""
-        }`}
-      >
-        {drill?.done ? (
-          <div className="anim-fade flex items-center justify-between gap-2 text-xs">
-            <span className={drill.last?.clean ? "text-emerald-300" : "text-rose-300"}>{drillOutcome(drill)}</span>
-            <button className="btn btn-sm" onClick={onNextDrill}>
-              Next <span className="kbd">Enter</span>
-            </button>
-          </div>
-        ) : ui.done ? (
+      <div className={`border-t border-line px-3.5 py-3 ${ui.missesHere ? "bg-rose-500/[0.08]" : ""}`}>
+        {ui.done ? (
           <div className="text-xs text-dim">Past the end of the replay. Keep playing freely.</div>
         ) : (
           <>
