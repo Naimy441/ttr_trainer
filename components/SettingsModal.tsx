@@ -228,7 +228,7 @@ export default function SettingsModal({
                   />
                 </div>
               )}
-              <Toggle label="Countdown" hint="READY · SET · GO before each game. Keys held during it pre-charge DAS." value={settings.countdown} onChange={(v) => setSettings({ ...settings, countdown: v })} />
+              <Toggle label="Countdown" hint="READY · SET · GO when you enter a mode. Retries start instantly. Keys held during it pre-charge DAS." value={settings.countdown} onChange={(v) => setSettings({ ...settings, countdown: v })} />
             </div>
           )}
 

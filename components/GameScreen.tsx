@@ -538,12 +538,15 @@ export default function GameScreen({
       syncWatch();
     } else {
       const opts = makeOpts(config, st);
+      // a new game in the same mode (retry) skips the countdown
+      const last = lastStartRef.current;
+      const again = !!last && last.config === config && last.runId !== runId;
       sessRef.current = new LiveSession(opts, {
         source: src,
         coach: config.kind === "coach",
         startPiece: config.kind === "coach" ? config.startPiece : 0,
         // burst mode starts frozen, waiting for the first burst
-        countdown: st.countdown && !st.burstMode,
+        countdown: st.countdown && !st.burstMode && !again,
       });
       sessRef.current.setBurst(st.burstMode, performance.now());
       sessRef.current.finesse = st.finesseMode;
