@@ -65,7 +65,7 @@ export const DEFAULT_SETTINGS: Settings = {
     rotateCCW: ["KeyZ"],
     rotate180: ["KeyA"],
     hold: ["KeyC", "ShiftLeft"],
-    retry: ["KeyR"],
+    retry: ["KeyN", "KeyR"],
     hint: ["KeyH"],
   },
   volume: 0.7,
@@ -100,6 +100,10 @@ export function loadSettings(): Settings {
     if (!raw) return DEFAULT_SETTINGS;
     const p = JSON.parse(raw);
     if (p.bg && p.bg !== "cycle" && p.bg !== "off" && !BG_THEMES.some((t) => t.id === p.bg)) p.bg = "cycle";
+    // settings saved before N started a new game only have R
+    const saved = p.keys as Partial<Settings["keys"]> | undefined;
+    if (saved?.retry?.length === 1 && saved.retry[0] === "KeyR" && !Object.values(saved).some((c) => c.includes("KeyN")))
+      saved.retry = ["KeyN", "KeyR"];
     return {
       ...DEFAULT_SETTINGS,
       ...p,
@@ -126,7 +130,7 @@ export const KEY_LABELS: Record<GameKey | "retry" | "hint", string> = {
   rotateCCW: "Rotate counter-clockwise",
   rotate180: "Rotate 180°",
   hold: "Hold",
-  retry: "Retry",
+  retry: "New game",
   hint: "Coach hint",
 };
 

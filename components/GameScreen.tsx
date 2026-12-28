@@ -2124,7 +2124,7 @@ function Results({
         )}
         <div className="mt-3 flex gap-1.5">
           <button className="btn btn-primary flex-1" onClick={onRetry}>
-            Retry <span className="kbd !border-black/25 !text-black/60">{retryKey}</span>
+            New game <span className="kbd !border-black/25 !text-black/60">{retryKey}</span>
           </button>
           {onWatch && (
             <button className="btn" onClick={onWatch}>
