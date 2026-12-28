@@ -7,7 +7,7 @@ npm run dev   # → http://localhost:3000
 ```
 
 ## Modes
-- **40 Lines / Blitz / Zen**: free play with PBs, undo (`Ctrl/⌘+Z`) and redo (`Ctrl/⌘+Shift+Z`).
+- **40 Lines / Blitz / Zen**: free play with PBs, undo (`Ctrl/⌘+Z`) and redo (`Ctrl/⌘+Shift+Z`). Undo can be turned off in Settings → Controls.
 - **Watch**: replay viewer with scrubbing, speed control, piece stepping (← →), a live input display, per-piece keys and finesse, and an optional "where it lands" ghost (`H`).
 - **Coach**: the same pieces as the replay. If you place a piece anywhere other than where the pro did, it is rewound. `H` reveals the pro's spot plus the fastest key sequence, `K` places the piece for you, and `G` toggles training wheels (always show the spot). You can start from any piece (`P` in Watch, or the slider on the replay page).
 - **Play the same seed**: race the pro's splits with a live ± pace readout.

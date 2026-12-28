@@ -485,7 +485,7 @@ export default function GameScreen({
         up: (k) => s0()?.keyUp(k, performance.now()),
         undo: () => {
           const s = s0();
-          if (!s || s.paused) return;
+          if (!s || s.paused || !settingsRef.current.allowUndo) return;
           s.undo();
           syncCoach();
         },
@@ -1002,6 +1002,7 @@ export default function GameScreen({
       if (!s) return;
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ") {
         e.preventDefault();
+        if (!settingsRef.current.allowUndo) return;
         if (e.shiftKey) s.redo();
         else s.undo();
         syncCoach();
@@ -1009,6 +1010,7 @@ export default function GameScreen({
       }
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyY") {
         e.preventDefault();
+        if (!settingsRef.current.allowUndo) return;
         s.redo();
         syncCoach();
         return;

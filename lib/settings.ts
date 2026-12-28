@@ -39,6 +39,7 @@ export interface Settings {
   ghost: number; // 0..1
   grid: number; // 0..1
   countdown: boolean;
+  allowUndo: boolean; // undo/redo shortcuts and the two-finger swipe
   actionText: boolean;
   actionTextSide: "left" | "right";
   username: string;
@@ -75,6 +76,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ghost: 0.5,
   grid: 0.5,
   countdown: true,
+  allowUndo: true,
   actionText: true,
   actionTextSide: "left",
   username: "player",

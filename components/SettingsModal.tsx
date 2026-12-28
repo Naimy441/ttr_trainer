@@ -133,6 +133,9 @@ export default function SettingsModal({
                 <span className="kbd">Ctrl/⌘ Z</span> undo · <span className="kbd">Ctrl/⌘ ⇧ Z</span> redo · coach <span className="kbd">K</span> place for me ·{" "}
                 <span className="kbd">G</span> training wheels.
               </div>
+              <div className="mt-2 border-t border-line px-3">
+                <Toggle label="Undo" hint="Turn off to disable undo and redo, both the shortcuts and the two-finger swipe." value={settings.allowUndo} onChange={(v) => setSettings({ ...settings, allowUndo: v })} />
+              </div>
             </div>
           )}
 
@@ -150,7 +153,7 @@ export default function SettingsModal({
                 <span className="text-dim">Swipe up</span>
                 <span>Hold</span>
                 <span className="text-dim">Two-finger swipe up</span>
-                <span>Undo</span>
+                <span>{settings.allowUndo ? "Undo" : "Undo (turned off in Controls)"}</span>
                 <span className="text-dim">Flick down</span>
                 <span>Hard drop</span>
                 <span className="text-dim">Drag down slowly</span>
